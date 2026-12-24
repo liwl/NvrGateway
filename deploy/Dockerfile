@@ -3,8 +3,9 @@
 FROM --platform=linux/amd64 mcr.microsoft.com/dotnet/aspnet:6.0-bookworm-slim
 
 # 运行镜像不包含 curl/wget；健康检查使用内置的 --healthcheck 探测模式（只复用 .NET 运行时）。
+# 原生 SDK 与仓库目录一致：发布到 /app/sdk/{Brand}/Linux/x64，海康组件在同级 HCNetSDKCom。
 ENV ASPNETCORE_URLS=http://0.0.0.0:5080 \
-    LD_LIBRARY_PATH=/app:/app/HCNetSDKCom \
+    LD_LIBRARY_PATH=/app/sdk/Hikvision/Linux/x64:/app/sdk/Hikvision/Linux/x64/HCNetSDKCom:/app/sdk/Dahua/Linux/x64:/app/sdk/Uniview/Linux/x64 \
     DOTNET_RUNNING_IN_CONTAINER=true \
     HOME=/tmp
 
