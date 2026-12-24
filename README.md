@@ -35,7 +35,13 @@ dotnet publish src/NvrGateway.Api/NvrGateway.Api.csproj -c Release -r linux-x64 
 
 ## 原生 SDK 目录
 
-Windows x64 SDK 已位于以下目录，构建时会自动复制到输出目录：
+原生 SDK 统一按以下层级存放在仓库中，构建和发布时按原目录结构复制，不做打平或重命名：
+
+~~~text
+sdk/{Brand}/{OperatingSystem}/{Architecture}
+~~~
+
+Windows x64 SDK 已位于以下目录：
 
 ~~~text
 sdk/Hikvision/Windows/x64
@@ -43,23 +49,44 @@ sdk/Dahua/Windows/x64
 sdk/Uniview/Windows/x64
 ~~~
 
-仓库当前包含海康 Linux x64 SDK：
+仓库当前包含海康、大华与宇视 Linux x64 SDK：
 
 ~~~text
 sdk/Hikvision/Linux/x64
-~~~
-
-大华、宇视 Linux SDK 需要从厂商取得对应版本，并分别放入：
-
-~~~text
 sdk/Dahua/Linux/x64
 sdk/Uniview/Linux/x64
 ~~~
 
-Linux 上厂商主库的依赖通常也必须处于动态链接器搜索路径。进入发布目录后可这样启动：
+打包由资源项目 `src/NvrGateway.NativeSdk/NvrGateway.NativeSdk.csproj` 统一负责，
+`NvrGateway.Api` 通过 `ProjectReference` 引用它（并传入 `NativeSdkOs`）。该项目把
+`sdk/**` 中所有平台的库都以 `Content` 项列入（在解决方案资源管理器中 Windows 与 Linux
+目录都可见，说明文档以 `None` 展示），`Link=TargetPath=sdk/...` 保留原目录层级；
+复制由 `NativeSdkOs` 决定：`dotnet build` 按构建主机系统选择，`dotnet publish -r win-x64|linux-x64`
+按目标 RID 选择，只有目标操作系统的目录设置 `CopyToOutputDirectory/CopyToPublishDirectory=PreserveNewest`。
+例如发布后的目录结构为：
+
+~~~text
+sdk/Hikvision/Windows/x64/HCNetSDK.dll
+sdk/Hikvision/Windows/x64/HCNetSDKCom/*.dll
+sdk/Hikvision/Linux/x64/libhcnetsdk.so
+sdk/Hikvision/Linux/x64/HCNetSDKCom/*.so
+sdk/Dahua/Windows/x64/dhnetsdk.dll
+sdk/Dahua/Linux/x64/libdhnetsdk.so
+~~~
+
+海康设备网络 SDK 自身要求组件目录名为 `HCNetSDKCom` 且与主库同级，仓库中即使用该名称，
+因此无需再做目录改名。程序运行时的解析顺序（`NativeSdkLibraryResolver`）：
+
+1. `sdk/{Brand}/{OperatingSystem}/{Architecture}`（标准发布位置）
+2. 程序根目录（兼容手动扁平拷贝）
+3. `runtimes/{rid}/native`（兼容 NuGet 原生资源约定）
+4. 系统库搜索路径 / `LD_LIBRARY_PATH`
+
+加载主库前会先预加载同一 SDK 目录内的其他原生库，让隐式依赖（`HCCore`、`OpenSSL` 等）
+绑定到随仓库发布的版本。Linux 上动态链接器还需要能找到这些库，进入发布目录后可这样启动：
 
 ~~~bash
-export LD_LIBRARY_PATH="$PWD:$PWD/HCNetSDKCom:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$PWD/sdk/Hikvision/Linux/x64:$PWD/sdk/Hikvision/Linux/x64/HCNetSDKCom:$PWD/sdk/Dahua/Linux/x64:$PWD/sdk/Uniview/Linux/x64:${LD_LIBRARY_PATH:-}"
 dotnet NvrGateway.Api.dll --urls http://127.0.0.1:5080
 ~~~
 
@@ -160,12 +187,12 @@ deploy/
 ~~~
 
 镜像基于 `mcr.microsoft.com/dotnet/aspnet:6.0-bookworm-slim`（glibc，禁止 Alpine/musl），
-框架依赖模式运行；`deploy/app` 约 14 MB，包含 `wwwroot/ui`、海康 Linux 运行库
-（`libhcnetsdk.so`、`libHCCore.so`、`libssl.so.3`、`libcrypto.so.3`、`HCNetSDKCom/`），
-不包含任何 Windows 原生 DLL。容器内设置：
+框架依赖模式运行；`deploy/app` 约 225 MB，包含 `wwwroot/ui` 和按仓库目录发布的
+`sdk/Hikvision/Linux/x64/`、`sdk/Dahua/Linux/x64/`、`sdk/Uniview/Linux/x64/`，不包含任何
+Windows 原生 DLL。容器内设置：
 
 - `ASPNETCORE_URLS=http://0.0.0.0:5080`
-- `LD_LIBRARY_PATH=/app:/app/HCNetSDKCom`
+- `LD_LIBRARY_PATH=/app/sdk/Hikvision/Linux/x64:/app/sdk/Hikvision/Linux/x64/HCNetSDKCom:/app/sdk/Dahua/Linux/x64:/app/sdk/Uniview/Linux/x64`
 - 使用非 root 账号运行（uid/gid `10001`）
 - 健康检查使用程序内置的 `--healthcheck <url>` 模式（只复用 .NET 运行时，不额外安装 curl/wget）
 - 不配置数据卷：服务无持久化，重启后会话、连接、事件全部清空，需重新提交设备
@@ -189,9 +216,9 @@ docker compose ps
 docker compose logs -f nvr-gateway
 ~~~
 
-- 仓库内 `appsettings.json` 的 `AdminPassword` 已留空；compose 通过
-  `${NvrGateway__AdminPassword:?...}` 强制要求从 `.env` 注入，避免默认口令进入镜像。
-  未配置管理员密码时登录端点返回 `503 AUTH_LOGIN_DISABLED`。
+- `deploy/refresh-app.sh` 在发布后会把 `deploy/app/appsettings.json` 的 `AdminPassword` 置空，
+  镜像内不含默认口令；compose 通过 `${NvrGateway__AdminPassword:?...}` 强制要求从 `.env`
+  注入。未配置管理员密码时登录端点返回 `503 AUTH_LOGIN_DISABLED`。
 - 默认端口映射为 `127.0.0.1:5080:5080`，仅对本机开放；如需局域网访问，先配置 TLS
   反向代理和 `NvrGateway__ApiKey`，再调整端口绑定。
 - 配置项：`NvrGateway__AdminUsername`（默认 `admin`）、`NvrGateway__AdminPassword`（必填）、
@@ -241,13 +268,56 @@ docker compose up -d
 真实设备验收：浏览器打开 `http://127.0.0.1:5080/ui`，用 `.env` 中的管理员账号和验证码登录，
 提交设备后确认状态为 Online；海康设备可刷新通道并看到通道名称。
 
-### 缺少大华/宇视 Linux SDK 时的行为
+### 宇视 SDK 版本与运行库
 
-镜像只包含仓库已有的海康 Linux SDK；`sdk/Dahua/Linux/x64`、`sdk/Uniview/Linux/x64`
-当前只有说明文档。此时创建大华或宇视连接会先返回 202 Accepted，随后登录失败进入
-Offline，`lastError.code` 为 `VENDOR_SDK_UNAVAILABLE`；不会导致进程崩溃，也不影响
-`/health/*`、`/ui` 和海康设备的正常连接。补齐厂商 Linux x64 库到对应目录后重新执行
-`bash deploy/refresh-app.sh` 并重建镜像即可。
+`sdk/Uniview/Windows/x64` 与 `sdk/Uniview/Linux/x64` 都来自宇视网络设备 SDK
+**V2.7.0.1**（Windows64 版与 Linux64 版同批次）。
+
+Linux 目录保留 `libNetDEVSDK.so` 及其加载必需的 22 个运行时库（`libmxml.so`、`libssl.so`、
+`libcrypto.so`、`libcurl.so`、`libNetDiscovery.so`、`libtunnel.so`、`libpolarssl.so`、
+`libevent.so`、`libCloudSDK.so`、`libNDPlayer.so`、`libNDRM.so` 及 `libNDPlayer` 依赖的
+11 个编解码/SDL 库），未纳入 `libcrypto.a`、`libssl.a`、`isf_face_detect.model` 等非必需文件。
+包内 `libmxml.so`、`libcurl.so`、`libevent.so` 的文件名与 SONAME（`libmxml.so.1`、
+`libcurl.so.4`、`libevent-2.0.so.5`）不一致且没有符号链接，因此必须把该目录加入
+`LD_LIBRARY_PATH`，由 `NativeSdkLibraryResolver` 在主库前预加载同目录库。
+
+Windows 目录保留 `NetDEVSDK.dll` 及其导入依赖闭包共 25 个 DLL（`NDRM_Module.dll`、
+`NDPlayer.dll`、`NDRtmp.dll`、`mxml1.dll`、`libcurl.dll`、`libssl-3-x64.dll`、
+`libcrypto-3-x64.dll`、`libtunnel.dll`、`pthreadVC2.dll`、`NetDEVDiscovery.dll`、
+`NetCloudSDK.dll`、`RSA.dll`、`NDRSA.dll`、`NDAO.dll`、`NDFace.dll`、`dsp_audio_aac.dll`、
+`avutil_audio_aac.dll`、`dsp_audio_aac_enc.dll`、`dsp_audio_g711.dll`、
+`dsp_video_h264_1.dll`、`fisheye_rectify.dll`、`libwinpthread-1.dll`、`msvcp90.dll`、
+`msvcr90.dll`，另附 `Microsoft.VC90.CRT.manifest`），未纳入 `NetDemo.exe`、MFC 运行库、
+硬件解码 DLL、`intel_gpu_dec.dll` 等播放相关文件。`libcrypto-3-x64.dll` / `libssl-3-x64.dll`
+依赖系统已安装的 VC++ 2015-2022 运行库（`VCRUNTIME140.dll` 与 UCRT），.NET 6 运行环境通常已具备。
+真实设备加载验证：Windows 下新库能完成 `NETDEV_Init` 并进入登录流程（对不可达地址返回
+`UNIVIEW_114` 而不是 `VENDOR_SDK_UNAVAILABLE`）。设备若使用 `LiteAPI`/`ONVIF` 等其他接入方式
+不在本网关范围。
+
+### 大华 SDK 版本与通道状态语义
+
+`sdk/Dahua/Windows/x64` 与 `sdk/Dahua/Linux/x64` 使用大华设备网络 SDK
+V3.061.0000002.0.R.261102（Windows C# 版 / Linux64 C# 版同批次）。Windows 目录中只保留
+`dhnetsdk.dll` 一个文件即可自包含运行（实测移除 `avnetsdk.dll`、`dhconfigsdk.dll`、
+`Infra.dll`、`Json.dll`、`NetFramework.dll` 等旧库后登录与通道查询仍正常）；Linux 目录按
+厂商说明保留 `libs/` 全部 6 个 `.so`（`libdhnetsdk.so`、`libdhconfigsdk.so`、`libavnetsdk.so`、
+`libStreamConvertor.so`、`libcrypto.so`、`libssl.so`），因为主库内部通过 `dlopen` 动态加载。
+容器与非容器启动时 `LD_LIBRARY_PATH` 需包含 `sdk/Dahua/Linux/x64`。
+
+大华通道刷新分两步：
+
+1. `CLIENT_QueryChannelName` 按通道读取名称（每通道 32 字节，UTF-8 失败回退 GBK）。
+2. `CLIENT_QueryDevInfo(0x0E / NET_QUERY_GET_CAMERA_STATE)` 读取每通道连接状态：
+   `2 CONNECTED → online=true / Normal / DAHUA_CONNECTED`、`1 CONNECTING → DAHUA_CONNECTING`、
+   `3 UNCONNECT → Offline / DAHUA_UNCONNECT`、`4 EMPTY → DAHUA_EMPTY`、
+   `5 DISABLE → Disabled / DAHUA_DISABLE`、其它为 `online=null / Unknown / DAHUA_CHANNEL_STATE_UNKNOWN`。
+
+部分固件（例如单通道 IPC，`devType=20`）不支持按通道状态查询：`QueryDevInfo(0x0E)` 返回
+`0x8000004F NET_UNSUPPORTED`，`CLIENT_QueryDevState(0x3A)` 返回 `0x80000007 NET_ILLEGAL_PARAM`。
+此时网关对 `channelCount == 1` 的设备降级为 `CLIENT_QueryDevState(0x35 NET_DEVSTATE_ONLINE)`
+判断设备在线：在线映射 `online=true / Normal / DAHUA_DEVICE_ONLINE`，离线映射
+`online=false / Offline / DAHUA_DEVICE_OFFLINE`。多通道设备若不支持 `0x0E` 仍返回 Unknown，
+不按设备在线状态猜测单个通道。
 
 ### 非 root 与只读根文件系统
 
