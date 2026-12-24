@@ -1,101 +1,30 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    目标平台操作系统：指定 RuntimeIdentifier 时按 RID，否则按构建主机。
+    ProjectReference 默认不会把 RuntimeIdentifier 传给被引用项目，因此显式传递 NativeSdkOs，
+    让原生 SDK 资源项目只发布对应操作系统的库。
+  -->
+  <PropertyGroup>
+    <NativeSdkOs>Windows</NativeSdkOs>
+    <NativeSdkOs Condition="'$(RuntimeIdentifier)' != '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-'))">Linux</NativeSdkOs>
+    <NativeSdkOs Condition="'$(RuntimeIdentifier)' != '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">Windows</NativeSdkOs>
+    <NativeSdkOs Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' != 'Windows_NT'">Linux</NativeSdkOs>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\NvrGateway.Contracts\NvrGateway.Contracts.csproj" />
     <ProjectReference Include="..\NvrGateway.Core\NvrGateway.Core.csproj" />
+    <!-- 原生 SDK 资源（sdk/{Brand}/{OS}/{Arch}）通过该引用按原目录结构进入输出与发布目录。 -->
+    <ProjectReference Include="..\NvrGateway.NativeSdk\NvrGateway.NativeSdk.csproj"
+                      AdditionalProperties="NativeSdkOs=$(NativeSdkOs)" />
   </ItemGroup>
 
-  <!--
-    普通构建按宿主系统选择原生库；指定 -r linux-x64/win-x64 发布时按目标 RID 选择。
-    SDK 文件仍全部显示在解决方案中，但不会把另一操作系统的库混入发布目录。
-  -->
-  <PropertyGroup>
-    <WindowsSdkCopyMode>Never</WindowsSdkCopyMode>
-    <LinuxSdkCopyMode>Never</LinuxSdkCopyMode>
-    <WindowsSdkCopyMode Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' == 'Windows_NT'">PreserveNewest</WindowsSdkCopyMode>
-    <LinuxSdkCopyMode Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' != 'Windows_NT'">PreserveNewest</LinuxSdkCopyMode>
-    <WindowsSdkCopyMode Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">PreserveNewest</WindowsSdkCopyMode>
-    <LinuxSdkCopyMode Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-'))">PreserveNewest</LinuxSdkCopyMode>
-  </PropertyGroup>
-
-  <!--
-    SDK 源文件统一采用 sdk/{Brand}/{OperatingSystem}/{Architecture}。
-    Link 让文件按相同层级显示在解决方案中；TargetPath 决定发布包内的实际位置。
-  -->
   <!-- 让直接运行 bin 下的 dll 与 publish 产物都能加载 Web 界面静态资源。 -->
   <ItemGroup>
     <Content Update="wwwroot\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-    </Content>
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="..\..\sdk\README.md">
-      <Link>NativeSdk\README.md</Link>
-    </None>
-    <None Include="..\..\sdk\Dahua\Linux\x64\README.md">
-      <Link>NativeSdk\Dahua\Linux\x64\README.md</Link>
-    </None>
-    <None Include="..\..\sdk\Uniview\Linux\x64\README.md">
-      <Link>NativeSdk\Uniview\Linux\x64\README.md</Link>
-    </None>
-
-    <Content Include="..\..\sdk\Hikvision\Windows\x64\*.dll">
-      <Link>NativeSdk\Hikvision\Windows\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(WindowsSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(WindowsSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-    <Content Include="..\..\sdk\Hikvision\Windows\x64\Components\*.dll">
-      <Link>NativeSdk\Hikvision\Windows\x64\Components\%(Filename)%(Extension)</Link>
-      <TargetPath>HCNetSDKCom\%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(WindowsSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(WindowsSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-
-    <Content Include="..\..\sdk\Hikvision\Linux\x64\*.so*">
-      <Link>NativeSdk\Hikvision\Linux\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(LinuxSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(LinuxSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-    <Content Include="..\..\sdk\Hikvision\Linux\x64\Components\*.so*">
-      <Link>NativeSdk\Hikvision\Linux\x64\Components\%(Filename)%(Extension)</Link>
-      <TargetPath>HCNetSDKCom\%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(LinuxSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(LinuxSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-
-    <Content Include="..\..\sdk\Dahua\Windows\x64\*.dll">
-      <Link>NativeSdk\Dahua\Windows\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(WindowsSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(WindowsSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-    <Content Include="..\..\sdk\Dahua\Linux\x64\*.so*">
-      <Link>NativeSdk\Dahua\Linux\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(LinuxSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(LinuxSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-
-    <Content Include="..\..\sdk\Uniview\Windows\x64\*.dll">
-      <Link>NativeSdk\Uniview\Windows\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(WindowsSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(WindowsSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-    <Content Include="..\..\sdk\Uniview\Windows\x64\*.manifest">
-      <Link>NativeSdk\Uniview\Windows\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(WindowsSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(WindowsSdkCopyMode)</CopyToPublishDirectory>
-    </Content>
-    <Content Include="..\..\sdk\Uniview\Linux\x64\*.so*">
-      <Link>NativeSdk\Uniview\Linux\x64\%(Filename)%(Extension)</Link>
-      <TargetPath>%(Filename)%(Extension)</TargetPath>
-      <CopyToOutputDirectory>$(LinuxSdkCopyMode)</CopyToOutputDirectory>
-      <CopyToPublishDirectory>$(LinuxSdkCopyMode)</CopyToPublishDirectory>
     </Content>
   </ItemGroup>
 </Project>

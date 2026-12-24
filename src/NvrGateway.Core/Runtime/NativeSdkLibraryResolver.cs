@@ -5,7 +5,8 @@ namespace NvrGateway.Core;
 
 /// <summary>
 /// 把稳定的托管 P/Invoke 名称映射到 Windows DLL 或 Linux SO。
-/// 厂商 SDK 可以位于程序根目录，也可以放在标准 runtimes/{rid}/native 目录。
+/// 原生 SDK 按仓库目录 sdk/{Brand}/{OperatingSystem}/{Architecture} 原样发布，
+/// 优先从该目录加载；同时兼容扁平输出目录和标准 runtimes/{rid}/native 目录。
 /// </summary>
 internal static class NativeSdkLibraryResolver
 {
@@ -48,21 +49,19 @@ internal static class NativeSdkLibraryResolver
         Assembly assembly,
         DllImportSearchPath? searchPath)
     {
-        var candidates = GetCandidates(libraryName);
-        if (candidates.Count == 0)
+        if (!TryGetSpec(libraryName, out var brand, out var candidates))
         {
             return IntPtr.Zero;
         }
 
-        var runtimeId = OperatingSystem.IsWindows() ? "win-x64" : "linux-x64";
-        var searchDirectories = new[]
+        foreach (var directory in GetSearchDirectories(brand))
         {
-            AppContext.BaseDirectory,
-            Path.Combine(AppContext.BaseDirectory, "runtimes", runtimeId, "native")
-        };
+            if (!Directory.Exists(directory))
+            {
+                continue;
+            }
 
-        foreach (var directory in searchDirectories)
-        {
+            PreloadDependencies(directory, candidates);
             foreach (var candidate in candidates)
             {
                 var fullPath = Path.Combine(directory, candidate);
@@ -85,29 +84,77 @@ internal static class NativeSdkLibraryResolver
         return IntPtr.Zero;
     }
 
-    private static IReadOnlyList<string> GetCandidates(string libraryName)
+    private static IReadOnlyList<string> GetSearchDirectories(string brand)
     {
+        var baseDirectory = AppContext.BaseDirectory;
+        var operatingSystem = OperatingSystem.IsWindows() ? "Windows" : "Linux";
+        var runtimeId = OperatingSystem.IsWindows() ? "win-x64" : "linux-x64";
+        return new[]
+        {
+            // 发布目录标准位置：sdk/{Brand}/{OperatingSystem}/{Architecture}。
+            Path.Combine(baseDirectory, "sdk", brand, operatingSystem, "x64"),
+            // 兼容直接拷贝到程序根目录的扁平部署。
+            baseDirectory,
+            // 兼容 NuGet 原生资源约定。
+            Path.Combine(baseDirectory, "runtimes", runtimeId, "native")
+        };
+    }
+
+    /// <summary>
+    /// 加载 SDK 目录内同级的其他原生库，让主库的隐式依赖（如 HCCore、OpenSSL）
+    /// 绑定到随仓库发布的版本，而不是系统路径里恰好存在的同名库。
+    /// </summary>
+    private static void PreloadDependencies(string directory, IReadOnlyList<string> candidates)
+    {
+        foreach (var path in Directory.EnumerateFiles(directory))
+        {
+            var fileName = Path.GetFileName(path);
+            if (candidates.Contains(fileName, StringComparer.OrdinalIgnoreCase) || !IsNativeLibrary(fileName))
+            {
+                continue;
+            }
+
+            NativeLibrary.TryLoad(path, out _);
+        }
+    }
+
+    private static bool IsNativeLibrary(string fileName)
+        => OperatingSystem.IsWindows()
+            ? fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            : fileName.EndsWith(".so", StringComparison.Ordinal) || fileName.Contains(".so.", StringComparison.Ordinal);
+
+    private static bool TryGetSpec(
+        string libraryName,
+        out string brand,
+        out IReadOnlyList<string> candidates)
+    {
+        var windows = OperatingSystem.IsWindows();
+
         if (libraryName == Hikvision)
         {
-            return OperatingSystem.IsWindows()
-                ? new[] { "HCNetSDK.dll" }
-                : new[] { "libhcnetsdk.so" };
+            brand = "Hikvision";
+            candidates = windows ? new[] { "HCNetSDK.dll" } : new[] { "libhcnetsdk.so" };
+            return true;
         }
 
         if (libraryName == Dahua)
         {
-            return OperatingSystem.IsWindows()
-                ? new[] { "dhnetsdk.dll" }
-                : new[] { "libdhnetsdk.so" };
+            brand = "Dahua";
+            candidates = windows ? new[] { "dhnetsdk.dll" } : new[] { "libdhnetsdk.so" };
+            return true;
         }
 
         if (libraryName == Uniview)
         {
-            return OperatingSystem.IsWindows()
+            brand = "Uniview";
+            candidates = windows
                 ? new[] { "NetDEVSDK.dll" }
                 : new[] { "libNetDEVSDK.so", "libnetdevsdk.so" };
+            return true;
         }
 
-        return Array.Empty<string>();
+        brand = string.Empty;
+        candidates = Array.Empty<string>();
+        return false;
     }
 }

@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    原生 SDK 资源项目：不包含托管代码，只负责把仓库中的
+    sdk/{Brand}/{OperatingSystem}/{Architecture} 目录按原目录结构复制到引用方的
+    输出目录和发布目录。NvrGateway.Api 通过 ProjectReference 引用本项目并传递 NativeSdkOs。
+
+    平台选择规则：
+    - 引用方显式传入 NativeSdkOs 时使用传入值；
+    - 否则指定了 RuntimeIdentifier 时按 RID（win-* → Windows，linux-* → Linux）；
+    - 否则按当前构建主机操作系统。
+
+    所有操作系统目录始终作为项目项存在（在解决方案资源管理器中可见），
+    只有目标操作系统的库会被复制到输出与发布目录。
+  -->
+  <PropertyGroup>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <IsPackable>false</IsPackable>
+
+    <NativeSdkOs Condition="'$(NativeSdkOs)' == '' and '$(RuntimeIdentifier)' != '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-'))">Linux</NativeSdkOs>
+    <NativeSdkOs Condition="'$(NativeSdkOs)' == '' and '$(RuntimeIdentifier)' != '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">Windows</NativeSdkOs>
+    <NativeSdkOs Condition="'$(NativeSdkOs)' == '' and '$(OS)' != 'Windows_NT'">Linux</NativeSdkOs>
+    <NativeSdkOs Condition="'$(NativeSdkOs)' == ''">Windows</NativeSdkOs>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 说明文档只在解决方案中展示，不进入构建与发布产物。 -->
+    <None Include="..\..\sdk\**\*.md">
+      <Link>sdk\%(RecursiveDir)%(Filename)%(Extension)</Link>
+    </None>
+
+    <!--
+      全部平台的运行库都列入项目（Windows 与 Linux 在解决方案资源管理器中都可见）；
+      Link 与 TargetPath 保留 sdk/{Brand}/{OperatingSystem}/{Architecture} 层级，
+      HCNetSDKCom 等厂商子目录也原样保留，不再重命名或打平。
+      默认不复制，下面按 NativeSdkOs 只对目标操作系统的目录开启复制。
+    -->
+    <Content Include="..\..\sdk\**\*"
+             Exclude="..\..\sdk\**\*.md"
+             Link="sdk\%(RecursiveDir)%(Filename)%(Extension)"
+             TargetPath="sdk\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="Never"
+             CopyToPublishDirectory="Never" />
+
+    <Content Condition="'$(NativeSdkOs)' == 'Windows'"
+             Update="..\..\sdk\*\Windows\**\*"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Condition="'$(NativeSdkOs)' == 'Linux'"
+             Update="..\..\sdk\*\Linux\**\*"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

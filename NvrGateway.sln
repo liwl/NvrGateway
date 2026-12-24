@@ -8,6 +8,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NvrGateway.Core", "src\NvrG
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NvrGateway.Api", "src\NvrGateway.Api\NvrGateway.Api.csproj", "{67A6E8E3-A01B-4F0A-AFA6-27805183687C}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NvrGateway.NativeSdk", "src\NvrGateway.NativeSdk\NvrGateway.NativeSdk.csproj", "{255822C6-7C86-4941-B8FE-B233306E4AB7}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -40,6 +42,14 @@ Global
 		{67A6E8E3-A01B-4F0A-AFA6-27805183687C}.Release|Any CPU.Build.0 = Release|Any CPU
 		{67A6E8E3-A01B-4F0A-AFA6-27805183687C}.Release|x64.ActiveCfg = Release|x64
 		{67A6E8E3-A01B-4F0A-AFA6-27805183687C}.Release|x64.Build.0 = Release|x64
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Debug|x64.Build.0 = Debug|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Release|Any CPU.Build.0 = Release|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Release|x64.ActiveCfg = Release|Any CPU
+		{255822C6-7C86-4941-B8FE-B233306E4AB7}.Release|x64.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
