@@ -1,0 +1,456 @@
+# NvrGateway.Api 手动接口测试（app.http / .http 文件）
+# 使用方式：先运行 NvrGateway.Api（http://127.0.0.1:5080），
+# 然后在 VS Code（REST Client）或 Visual Studio（.http 编辑器）中逐个点击 "Send Request"。
+# 注意：本网关的连接是异步建立的，POST /connections 返回 202 Accepted 后，
+#      状态会由后台队列从 Accepted -> Connecting -> Online（或 AuthenticationFailed / Offline）流转，
+#      因此需要先 POST，再 GET 查看最终状态。
+# 鉴权：appsettings.json 中 NvrGateway:ApiKey 为空时关闭鉴权；若开启，请在每个请求上加 X-Api-Key 头。
+# 前置条件：NvrGateway:SimulatorEnabled = true（默认），
+#          否则 host "partial-demo" 等模拟地址不会生效，且需要真实 NVR 设备。
+# 自动化脚本：所有产生数据的请求都按“先创建、后验证、最后删除”的顺序排列，
+#            直接从上到下执行即可。
+
+@baseUrl = http://127.0.0.1:5080
+
+# 通用设备
+@deviceId = test-hik-001
+# 第二路通道无视频的模拟设备
+@partialDeviceId = test-hik-partial
+# 认证失败场景（password = invalid）
+@authFailDeviceId = test-hik-authfail
+# 网络不可达场景（host 含 offline）
+@offlineDeviceId = test-hik-offline
+
+### ---------------------------------------------------------------------------
+### 0. 运行信息与健康检查
+### ---------------------------------------------------------------------------
+
+# 根端点：返回服务名、实例 ID 和文档地址
+GET {{baseUrl}}/
+Accept: application/json
+
+### 运行信息：实例 ID、启动时间、当前会话数、容量与模拟器开关
+GET {{baseUrl}}/api/v1/runtime
+Accept: application/json
+
+### 存活探针
+GET {{baseUrl}}/health/live
+Accept: application/json
+
+### 就绪探针
+GET {{baseUrl}}/health/ready
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 1. POST /api/v1/connections —— 创建临时连接
+### ---------------------------------------------------------------------------
+
+# 正常创建（模拟器，host=partial-demo 时第 2 路通道为 NoVideo）
+# 期望：202 Accepted，Location 指向 /api/v1/connections/test-hik-001
+#       body: { instanceId, deviceId, brand: "Hikvision", status: "Accepted", acceptedAt }
+# @name createConnection
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{deviceId}}",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "channelPolling": {
+    "enabled": false,
+    "intervalSeconds": 10,
+    "staleAfterSeconds": 20
+  }
+}
+
+### 幂等创建：使用与上面“完全相同”的参数
+# 期望：202 Accepted，且 instanceId / deviceId 与首次一致（不会新建会话）
+POST {{baseU}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{deviceId}}",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "channelPolling": {
+    "enabled": false,
+    "intervalSeconds": 10,
+    "staleAfterSeconds": 20
+  }
+}
+
+### deviceId 冲突：同一 deviceId 但 host 不同
+# 期望：409 Conflict，code = CONNECTION_DEVICE_ID_CONFLICT
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{deviceId}}",
+  "brand": "Hikvision",
+  "host": "another-host",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### 认证失败场景：password = invalid
+# 期望：202 Accepted；随后 GET 该设备应看到 status = "AuthenticationFailed"
+#       且 lastError.code = "CONNECTION_AUTHENTICATION_FAILED"
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{authFailDeviceId}}",
+  "brand": "Dahua",
+  "host": "auth-demo",
+  "port": 37777,
+  "username": "admin",
+  "password": "invalid"
+}
+
+### 网络不可达场景：host 含 "offline"
+# 期望：202 Accepted；随后 GET 该设备应看到 status 不是 "Online"（Offline/Faulted）
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{offlineDeviceId}}",
+  "brand": "Uniview",
+  "host": "unreachable-offline-demo",
+  "port": 80,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### 携带 Webhook 的创建：合法 HTTPS URL
+# 期望：202 Accepted，session 保存 webhook 配置
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{partialDeviceId}}",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "channelPolling": {
+    "enabled": true,
+    "intervalSeconds": 10,
+    "staleAfterSeconds": 30
+  },
+  "webhook": {
+    "url": "https://example.com/nvr/events",
+    "secret": "demo-secret",
+    "eventTypes": ["DeviceOnline", "DeviceDisconnected", "DeviceRemoved"]
+  }
+}
+
+### ---------------------------------------------------------------------------
+### 2. 创建请求的参数校验（全部期望 400 + VALIDATION_ERROR）
+### ---------------------------------------------------------------------------
+
+### 缺少 deviceId
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### deviceId 含非法字符（空格）
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "bad device id",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### 缺少 host
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-no-host",
+  "brand": "Hikvision",
+  "host": "",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### port 越界（> 65535）
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-bad-port",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 70000,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### 缺少 password
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-no-password",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": ""
+}
+
+### channelPolling.intervalSeconds 小于最小值（配置为 10）
+# 期望：400，提示 must be at least 10
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-polling-interval",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "channelPolling": {
+    "enabled": true,
+    "intervalSeconds": 1,
+    "staleAfterSeconds": 20
+  }
+}
+
+### channelPolling.staleAfterSeconds 小于 intervalSeconds
+# 期望：400
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-polling-stale",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "channelPolling": {
+    "enabled": true,
+    "intervalSeconds": 60,
+    "staleAfterSeconds": 30
+  }
+}
+
+### webhook.url 非法（非绝对 HTTP/HTTPS URL）
+# 期望：400，code = WEBHOOK_CONFIGURATION_INVALID
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-webhook",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "webhook": {
+    "url": "not-a-valid-url"
+  }
+}
+
+### brand 传非法枚举值（模型绑定失败）
+# 期望：400，code = VALIDATION_ERROR（BadHttpRequestException 分支）
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "validate-brand",
+  "brand": "NotABrand",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password"
+}
+
+### ---------------------------------------------------------------------------
+### 3. GET /api/v1/connections —— 查询全部连接
+### ---------------------------------------------------------------------------
+
+# 期望：200，返回按 deviceId 升序的 ConnectionStatusResponse 数组
+GET {{baseUrl}}/api/v1/connections
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 4. GET /api/v1/connections/{deviceId} —— 查询单个连接状态
+### ---------------------------------------------------------------------------
+
+# 正常设备：多次发送可观察 Accepted -> Connecting -> Online 的状态流转
+GET {{baseUrl}}/api/v1/connections/{{deviceId}}
+Accept: application/json
+
+### 认证失败设备：期望 status = "AuthenticationFailed" 且 lastError 有值
+GET {{baseUrl}}/api/v1/connections/{{authFailDeviceId}}
+Accept: application/json
+
+### 离线设备：期望 status 为 Offline / Faulted，retryCount 会随时间增长
+GET {{baseUrl}}/api/v1/connections/{{offlineDeviceId}}
+Accept: application/json
+
+### 不存在的设备
+# 期望：404，code = CONNECTION_NOT_FOUND
+GET {{baseUrl}}/api/v1/connections/not-exists-device
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 5. GET /api/v1/connections/{deviceId}/channels —— 通道快照
+### ---------------------------------------------------------------------------
+
+# partial-demo：期望 200，channelCount = 4，第 2 路 signalStatus = "NoVideo"
+GET {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channels
+Accept: application/json
+
+# 不存在的设备：期望 404
+GET {{baseUrl}}/api/v1/connections/not-exists-device/channels
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 6. POST /api/v1/connections/{deviceId}/channels/refresh —— 主动刷新通道
+### ---------------------------------------------------------------------------
+
+# 期望：200 返回最新 ChannelSnapshotResponse，refreshStatus = "Success"
+# 注意：设备必须已 Online，否则返回 409 CONNECTION_NOT_ONLINE。
+#      若刚创建完立刻执行，请稍等片刻或先重发本请求。
+# 多次执行可验证 isStale 由 true -> false 的变化。
+POST {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channels/refresh
+
+### 未上线设备刷新：期望 409，code = CONNECTION_NOT_ONLINE
+POST {{baseUrl}}/api/v1/connections/{{offlineDeviceId}}/channels/refresh
+
+### 不存在的设备刷新：期望 404
+POST {{baseUrl}}/api/v1/connections/not-exists-device/channels/refresh
+
+### ---------------------------------------------------------------------------
+### 7. PUT /api/v1/connections/{deviceId}/channel-polling —— 修改轮询设置
+### ---------------------------------------------------------------------------
+
+# 关闭轮询：期望 200，返回的设备状态中 channelPolling.enabled = false
+PUT {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channel-polling
+Content-Type: application/json
+
+{
+  "enabled": false,
+  "intervalSeconds": 60,
+  "staleAfterSeconds": 120
+}
+
+### 开启轮询：期望 200，enabled = true
+PUT {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channel-polling
+Content-Type: application/json
+
+{
+  "enabled": true,
+  "intervalSeconds": 10,
+  "staleAfterSeconds": 20
+}
+
+### 非法轮询参数：intervalSeconds 小于最小值
+# 期望：400，VALIDATION_ERROR
+PUT {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channel-polling
+Content-Type: application/json
+
+{
+  "enabled": true,
+  "intervalSeconds": 5,
+  "staleAfterSeconds": 20
+}
+
+### 不存在的设备：期望 404
+PUT {{baseUrl}}/api/v1/connections/not-exists-device/channel-polling
+Content-Type: application/json
+
+{
+  "enabled": true,
+  "intervalSeconds": 10,
+  "staleAfterSeconds": 20
+}
+
+### ---------------------------------------------------------------------------
+### 8. POST /api/v1/connections/{deviceId}/reconnect —— 手动重连
+### ---------------------------------------------------------------------------
+
+# 期望：202 Accepted，Location 指向该设备；body 为该设备最新状态
+# 重连后状态先变为 "Reconnecting"，再回到 Online
+POST {{baseUrl}}/api/v1/connections/{{deviceId}}/reconnect
+
+### 重连离线设备：期望 202，随后状态仍可能为 Offline（重连失败会重试）
+POST {{baseUrl}}/api/v1/connections/{{offlineDeviceId}}/reconnect
+
+### 不存在的设备重连：期望 404
+POST {{baseUrl}}/api/v1/connections/not-exists-device/reconnect
+
+### ---------------------------------------------------------------------------
+### 9. GET /api/v1/events —— 运行期事件增量查询
+### ---------------------------------------------------------------------------
+
+# 全部事件：期望 200，包含 ConnectionAccepted 等
+GET {{baseUrl}}/api/v1/events
+Accept: application/json
+
+### 按设备过滤
+GET {{baseUrl}}/api/v1/events?deviceId={{deviceId}}
+Accept: application/json
+
+### 按类型过滤 + 增量（afterSequence）
+GET {{baseUrl}}/api/v1/events?deviceId={{deviceId}}&type=ConnectionAccepted&afterSequence=0&limit=50
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 10. DELETE /api/v1/connections/{deviceId} —— 删除临时连接
+### ---------------------------------------------------------------------------
+
+# 期望：202 Accepted，body: { instanceId, deviceId, status: "Removed" }
+DELETE {{baseUrl}}/api/v1/connections/{{partialDeviceId}}
+
+### 删除后再次查询：期望 404 CONNECTION_NOT_FOUND
+GET {{baseUrl}}/api/v1/connections/{{partialDeviceId}}
+Accept: application/json
+
+### 重复删除同一设备：期望 404（会话已移除）
+DELETE {{baseUrl}}/api/v1/connections/{{partialDeviceId}}
+
+### 删除不存在设备：期望 404
+DELETE {{baseUrl}}/api/v1/connections/not-exists-device
+
+### ---------------------------------------------------------------------------
+### 11. 清理：删除测试数据，保持运行实例干净
+### ---------------------------------------------------------------------------
+
+DELETE {{baseUrl}}/api/v1/connections/{{deviceId}}
+
+###
+DELETE {{baseUrl}}/api/v1/connections/{{authFailDeviceId}}
+
+###
+DELETE {{baseUrl}}/api/v1/connections/{{offlineDeviceId}}
+
+### 最终确认：期望 200 且返回空数组
+GET {{baseUrl}}/api/v1/connections
+Accept: application/json

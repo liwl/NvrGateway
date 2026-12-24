@@ -1,0 +1,12 @@
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+TestResults/
+artifacts/
+# 厂商 SDK 二进制（海康/大华/宇视），保留说明文档
+sdk/**/*.dll
+sdk/**/*.so

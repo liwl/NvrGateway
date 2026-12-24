@@ -1,0 +1,54 @@
+@baseUrl = http://127.0.0.1:5080
+@deviceId = demo-hik-001
+
+GET {{baseUrl}}/api/v1/runtime
+
+###
+
+POST {{baseUrl}}/api/v1/connections
+Content-Type: application/json
+
+{
+  "deviceId": "{{deviceId}}",
+  "brand": "Hikvision",
+  "host": "partial-demo",
+  "port": 8000,
+  "username": "admin",
+  "password": "demo-password",
+  "channelPolling": {
+    "enabled": false,
+    "intervalSeconds": 10,
+    "staleAfterSeconds": 20
+  }
+}
+
+###
+
+GET {{baseUrl}}/api/v1/connections/{{deviceId}}
+
+###
+
+POST {{baseUrl}}/api/v1/connections/{{deviceId}}/channels/refresh
+
+###
+
+GET {{baseUrl}}/api/v1/connections/{{deviceId}}/channels
+
+###
+
+PUT {{baseUrl}}/api/v1/connections/{{deviceId}}/channel-polling
+Content-Type: application/json
+
+{
+  "enabled": true,
+  "intervalSeconds": 10,
+  "staleAfterSeconds": 20
+}
+
+###
+
+GET {{baseUrl}}/api/v1/events?deviceId={{deviceId}}
+
+###
+
+DELETE {{baseUrl}}/api/v1/connections/{{deviceId}}
