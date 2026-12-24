@@ -1,0 +1,35 @@
+services:
+  nvr-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: nvr-gateway:6.0-linux-amd64
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # 部署包固定关闭模拟器；需要真机联调时请临时用 -e NvrGateway__SimulatorEnabled=true 覆盖。
+      NvrGateway__SimulatorEnabled: "false"
+      NvrGateway__AdminUsername: "${NvrGateway__AdminUsername:-admin}"
+      NvrGateway__AdminPassword: "${NvrGateway__AdminPassword:?请在 deploy/.env 中设置 NvrGateway__AdminPassword}"
+      NvrGateway__ApiKey: "${NvrGateway__ApiKey:-}"
+    ports:
+      # 默认只绑定宿主机回环地址；如需局域网访问，请前置 TLS 反向代理后再修改此行。
+      - "127.0.0.1:5080:5080"
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "dotnet", "/app/NvrGateway.Api.dll", "--healthcheck", "http://127.0.0.1:5080/health/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # 本服务不持久化任何状态，因此不配置数据卷；重启后需重新提交设备连接。

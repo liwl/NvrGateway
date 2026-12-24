@@ -21,6 +21,14 @@
     SDK 源文件统一采用 sdk/{Brand}/{OperatingSystem}/{Architecture}。
     Link 让文件按相同层级显示在解决方案中；TargetPath 决定发布包内的实际位置。
   -->
+  <!-- 让直接运行 bin 下的 dll 与 publish 产物都能加载 Web 界面静态资源。 -->
+  <ItemGroup>
+    <Content Update="wwwroot\**">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="..\..\sdk\README.md">
       <Link>NativeSdk\README.md</Link>

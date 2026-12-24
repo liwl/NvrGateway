@@ -41,4 +41,13 @@ public sealed class GatewayOptions
 
     /// <summary>为空时关闭 API Key 校验；生产环境应配置非空值。</summary>
     public string ApiKey { get; set; } = string.Empty;
+
+    /// <summary>Web 管理界面登录用户名；与 AdminPassword 同时非空时启用会话登录。</summary>
+    public string AdminUsername { get; set; } = "admin";
+
+    /// <summary>Web 管理界面登录密码；建议通过环境变量注入，不写入配置文件。</summary>
+    public string AdminPassword { get; set; } = string.Empty;
+
+    /// <summary>登录令牌的有效期（分钟），重启后所有令牌自然失效。</summary>
+    public int SessionTokenLifetimeMinutes { get; set; } = 480;
 }

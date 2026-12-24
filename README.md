@@ -14,9 +14,10 @@
 - 海康、大华、宇视统一外部模型
 - 海康 HCNetSDK、大华 NetSDK、宇视 NetDEVSDK 的真实登录、注销、回调和通道查询适配器
 - Windows DLL / Linux SO 的跨平台动态加载
+- 同源托管的中文 Web 管理界面（入口 `/ui`）与内存会话登录
 
-当前默认启用 Simulator，它不会加载厂商 SDK，也不会连接真实 NVR。连接真实设备前请将
-`NvrGateway:SimulatorEnabled` 改为 `false`。
+`appsettings.json` 中 `NvrGateway:SimulatorEnabled` 当前为 `false`；需要无真实设备联调时改为
+`true` 或通过环境变量覆盖。启用 Simulator 时它不会加载厂商 SDK，也不会连接真实 NVR。
 
 ## 构建
 
@@ -69,7 +70,7 @@ dotnet NvrGateway.Api.dll --urls http://127.0.0.1:5080
 ## 运行
 
 ~~~powershell
-dotnet src\NvrGateway.Api\bin\x64\Debug\net6.0\NvrGateway.Api.dll --urls http://127.0.0.1:5080
+dotnet src\NvrGateway.Api\bin\Debug\net6.0\NvrGateway.Api.dll --urls http://127.0.0.1:5080
 ~~~
 
 健康检查：
@@ -120,6 +121,148 @@ GET /api/v1/connections/building-a-nvr-001
 | POST | /api/v1/connections/{deviceId}/channels/refresh | 刷新通道 |
 | PUT | /api/v1/connections/{deviceId}/channel-polling | 修改轮询 |
 | GET | /api/v1/events | 查询内存事件 |
+| GET | /api/v1/auth/captcha | 获取服务端图形验证码 |
+| POST | /api/v1/auth/login | 携带验证码登录并换取短期内存会话令牌 |
+| POST | /api/v1/auth/logout | 使当前会话令牌失效 |
+| GET | /api/v1/auth/session | 查询当前令牌信息 |
+
+## Web 管理界面
+
+界面由 API 进程同源托管，入口为 `http://127.0.0.1:5080/ui`，随 `dotnet publish` 一起输出，无需独立前端服务或构建步骤。`GET /` 仍返回原有 JSON 服务信息。
+
+启用会话登录（推荐通过环境变量注入密码，不要写入 `appsettings.json`）：
+
+~~~powershell
+$env:NvrGateway__AdminUsername = "admin"
+$env:NvrGateway__AdminPassword = "change-me"
+dotnet src\NvrGateway.Api\bin\Debug\net6.0\NvrGateway.Api.dll --urls http://127.0.0.1:5080
+~~~
+
+- 登录需先通过服务端图形验证码：`GET /api/v1/auth/captcha` 返回 SVG 图片与 `X-Nvr-Captcha-Id` 挑战标识，登录时把 `captchaId` 与 `captchaCode` 连同账号密码一起提交；验证码 2 分钟过期、无论成功失败均一次性消费，界面可点击图片或「换一张」刷新。
+- 浏览器用管理员账号登录，换取仅存于页面内存的短期令牌（`Authorization: Bearer`），不接触 `X-Api-Key`；刷新页面或进程重启后需重新登录。
+- 同时配置 `NvrGateway:ApiKey` 时，`/api/v1/*` 接受有效 `X-Api-Key` 或有效会话令牌；验证码与登录端点仍可访问以便换取令牌。
+- 未配置 `NvrGateway:AdminPassword` 时登录端点返回 `503 AUTH_LOGIN_DISABLED`，界面会提示未启用登录。
+- 界面不保存设备清单、密码或令牌到 localStorage/sessionStorage/Cookie；重启后必须重新提交设备。
+
+## 容器部署（Docker）
+
+`deploy/` 提供 Linux x64（`linux/amd64`）容器部署包：
+
+~~~text
+deploy/
+  app/                 dotnet publish -c Release -r linux-x64 的真实产物（脚本生成）
+  Dockerfile           glibc 运行镜像，仅 linux/amd64
+  docker-compose.yml   单服务编排
+  .env.example         环境变量模板
+  .dockerignore
+  .gitignore          忽略 .env 与 app/
+  refresh-app.sh      一键重建 deploy/app
+~~~
+
+镜像基于 `mcr.microsoft.com/dotnet/aspnet:6.0-bookworm-slim`（glibc，禁止 Alpine/musl），
+框架依赖模式运行；`deploy/app` 约 14 MB，包含 `wwwroot/ui`、海康 Linux 运行库
+（`libhcnetsdk.so`、`libHCCore.so`、`libssl.so.3`、`libcrypto.so.3`、`HCNetSDKCom/`），
+不包含任何 Windows 原生 DLL。容器内设置：
+
+- `ASPNETCORE_URLS=http://0.0.0.0:5080`
+- `LD_LIBRARY_PATH=/app:/app/HCNetSDKCom`
+- 使用非 root 账号运行（uid/gid `10001`）
+- 健康检查使用程序内置的 `--healthcheck <url>` 模式（只复用 .NET 运行时，不额外安装 curl/wget）
+- 不配置数据卷：服务无持久化，重启后会话、连接、事件全部清空，需重新提交设备
+
+### 准备与启动
+
+~~~bash
+# 1. 生成/刷新发布产物（代码或原生库变化后重新执行）
+bash deploy/refresh-app.sh
+
+# 2. 准备环境变量（.env 不进入镜像，也不要提交）
+cd deploy
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env，至少设置强密码：NvrGateway__AdminPassword=...
+
+# 3. 构建并启动
+docker compose build
+docker compose up -d
+docker compose ps
+docker compose logs -f nvr-gateway
+~~~
+
+- 仓库内 `appsettings.json` 的 `AdminPassword` 已留空；compose 通过
+  `${NvrGateway__AdminPassword:?...}` 强制要求从 `.env` 注入，避免默认口令进入镜像。
+  未配置管理员密码时登录端点返回 `503 AUTH_LOGIN_DISABLED`。
+- 默认端口映射为 `127.0.0.1:5080:5080`，仅对本机开放；如需局域网访问，先配置 TLS
+  反向代理和 `NvrGateway__ApiKey`，再调整端口绑定。
+- 配置项：`NvrGateway__AdminUsername`（默认 `admin`）、`NvrGateway__AdminPassword`（必填）、
+  `NvrGateway__ApiKey`（可选，设置后 `/api/v1/*` 需要 `X-Api-Key` 或会话令牌）；
+  `NvrGateway__SimulatorEnabled` 在 compose 中固定为 `false`，其他 `NvrGateway__*` 配置可
+  按需加入 `environment` 或 `.env`。
+- 健康检查使用 `/health/live`（Dockerfile）与 `/health/ready`（compose）。
+
+### 在 Docker 主机上验收（容器外 curl）
+
+~~~bash
+curl -fsS http://127.0.0.1:5080/health/live
+# 期望：{"status":"Healthy","instanceId":"..."}
+curl -fsS http://127.0.0.1:5080/health/ready
+# 期望：{"status":"Ready","instanceId":"...","simulator":false}
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5080/ui
+# 期望：200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5080/api/v1/auth/captcha
+# 期望：200
+docker compose exec nvr-gateway dotnet /app/NvrGateway.Api.dll --healthcheck http://127.0.0.1:5080/health/live; echo "exit=$?"
+# 期望：exit=0
+docker compose exec nvr-gateway id
+# 期望：uid=10001(nvrgateway) gid=10001(nvrgateway)
+docker compose ps
+# 期望：STATUS 为 Up ... (healthy)
+~~~
+
+模拟器 API 冒烟（不依赖真实 NVR；需先停掉 compose 服务释放 5080，且未设置 `ApiKey`）：
+
+~~~bash
+cd deploy
+docker compose down
+docker run --rm -d --name nvr-gateway-smoke --env-file .env \
+  -e NvrGateway__SimulatorEnabled=true -p 127.0.0.1:5080:5080 nvr-gateway:6.0-linux-amd64
+sleep 3
+curl -fsS -X POST http://127.0.0.1:5080/api/v1/connections \
+  -H 'Content-Type: application/json' \
+  -d '{"deviceId":"smoke-1","brand":"Hikvision","host":"simulated","port":8000,"username":"admin","password":"x"}'
+# 期望：202 Accepted，status 为 Accepted
+sleep 2
+curl -fsS http://127.0.0.1:5080/api/v1/connections/smoke-1
+# 期望：status 为 Online，lastError 为 null
+docker stop nvr-gateway-smoke
+docker compose up -d
+~~~
+
+真实设备验收：浏览器打开 `http://127.0.0.1:5080/ui`，用 `.env` 中的管理员账号和验证码登录，
+提交设备后确认状态为 Online；海康设备可刷新通道并看到通道名称。
+
+### 缺少大华/宇视 Linux SDK 时的行为
+
+镜像只包含仓库已有的海康 Linux SDK；`sdk/Dahua/Linux/x64`、`sdk/Uniview/Linux/x64`
+当前只有说明文档。此时创建大华或宇视连接会先返回 202 Accepted，随后登录失败进入
+Offline，`lastError.code` 为 `VENDOR_SDK_UNAVAILABLE`；不会导致进程崩溃，也不影响
+`/health/*`、`/ui` 和海康设备的正常连接。补齐厂商 Linux x64 库到对应目录后重新执行
+`bash deploy/refresh-app.sh` 并重建镜像即可。
+
+### 非 root 与只读根文件系统
+
+镜像默认以非 root 用户运行，`/app` 归该用户所有，`/tmp` 可写。`read_only: true` 默认
+未开启，因为原生 SDK 在只读根文件系统下是否需要可写临时目录尚未在容器内验证；如需启用，
+先在 Docker 主机验证：
+
+~~~bash
+cd deploy
+docker run --rm --read-only --tmpfs /tmp --env-file .env \
+  -e NvrGateway__SimulatorEnabled=true -p 127.0.0.1:5080:5080 nvr-gateway:6.0-linux-amd64
+~~~
+
+确认容器健康且模拟器冒烟通过后，再在 `docker-compose.yml` 中增加 `read_only: true` 与
+`tmpfs: [/tmp]`。
 
 ## Simulator 行为
 
@@ -143,7 +286,8 @@ GET /api/v1/connections/building-a-nvr-001
 - 密码不会写入文件、数据库或响应。
 - 运行期重连密码使用随机进程密钥和 AES-GCM 保存在内存。
 - API 日志不得开启请求正文记录。
-- 配置 NvrGateway:ApiKey 后，所有 /api 请求必须携带 X-Api-Key。
+- 配置 NvrGateway:ApiKey 后，所有 /api 请求必须携带 X-Api-Key 或有效的 Bearer 会话令牌。
+- 管理员密码与设备密码适用同等脱敏规则，不得写入日志、响应或浏览器存储。
 - 默认只应监听回环地址；开放到网络前需配置 HTTPS、API Key 和网络访问控制。
 
 ## 后续验证

@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NvrGateway · 运维台</title>
+<link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+<div id="loginOverlay" class="overlay hidden">
+  <form id="loginForm" class="login-card">
+    <div class="login-title">NvrGateway</div>
+    <div class="login-sub">多品牌 NVR 长连接服务 · 会话登录</div>
+    <label class="field">
+      <span>用户名</span>
+      <input id="loginUser" type="text" autocomplete="username" required autofocus>
+    </label>
+    <label class="field">
+      <span>密码</span>
+      <input id="loginPassword" type="password" autocomplete="current-password" required>
+    </label>
+    <label class="field">
+      <span>验证码</span>
+      <div class="captcha-row">
+        <input id="captchaCode" type="text" autocomplete="off" maxlength="8" required placeholder="输入图中字符">
+        <img id="captchaImage" class="captcha-img" alt="验证码" title="点击换一张">
+        <button type="button" id="btnCaptchaRefresh" class="btn btn-ghost btn-sm" title="换一张">换一张</button>
+      </div>
+    </label>
+    <div id="loginError" class="login-error"></div>
+    <button type="submit" class="btn btn-primary btn-block">登录</button>
+    <div class="login-note">令牌仅保存在当前页面内存，刷新后需重新登录。</div>
+  </form>
+</div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark"></span>
+    <span class="brand-name">NvrGateway</span>
+    <span class="sep">/</span>
+    <span class="brand-sub">运维台</span>
+  </div>
+  <div class="top-meta">
+    <span class="meta-chip" id="chipInstance" title="当前服务实例 ID">实例 --</span>
+    <span class="meta-chip" id="chipMode">--</span>
+    <span class="meta-chip" id="chipCapacity">0 / 0</span>
+    <span class="meta-chip" id="chipHealth">--</span>
+  </div>
+  <div class="top-actions">
+    <button id="btnRefreshAll" class="btn btn-ghost" title="立即刷新运行信息、连接与事件">刷新</button>
+    <span id="userLabel" class="user-label"></span>
+    <button id="btnLogout" class="btn btn-ghost hidden">退出</button>
+  </div>
+</header>
+
+<div id="errorBar" class="error-bar hidden"></div>
+
+<main class="layout">
+  <aside class="sidebar">
+    <div class="side-head">
+      <div class="side-title">连接会话 <span id="sideCount" class="count">0</span></div>
+      <button id="btnNew" class="btn btn-primary btn-sm">新建</button>
+    </div>
+    <div class="side-filters">
+      <input id="searchInput" type="text" placeholder="搜索设备 ID / 主机">
+      <select id="stateFilter" aria-label="按状态筛选">
+        <option value="">全部状态</option>
+        <option value="Online">Online</option>
+        <option value="Connecting">Connecting</option>
+        <option value="Reconnecting">Reconnecting</option>
+        <option value="Offline">Offline</option>
+        <option value="AuthenticationFailed">AuthenticationFailed</option>
+        <option value="Faulted">Faulted</option>
+        <option value="Accepted">Accepted</option>
+      </select>
+    </div>
+    <div id="stateSummary" class="state-summary"></div>
+    <div id="deviceList" class="device-list"></div>
+    <div class="side-foot">无持久化 · 重启后需重新提交设备</div>
+  </aside>
+
+  <section class="content">
+    <div id="overviewPane" class="pane">
+      <div class="pane-head">
+        <div>
+          <h1>运行概览</h1>
+          <p class="muted">所有设备参数仅来自 HTTP 请求，进程内维护会话、通道快照与事件。</p>
+        </div>
+        <button id="btnNewFromOverview" class="btn btn-primary">新建连接</button>
+      </div>
+      <div id="statCards" class="stat-cards"></div>
+      <div class="panel">
+        <div class="panel-head">
+          <span>运行期事件</span>
+          <div class="panel-tools">
+            <select id="overviewEventType" aria-label="事件类型筛选">
+              <option value="">全部类型</option>
+            </select>
+            <span id="overviewSeq" class="muted mono"></span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>时间</th><th>序号</th><th>设备</th><th>类型</th><th>原因</th><th>厂商码</th></tr></thead>
+            <tbody id="overviewEvents"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div id="detailPane" class="pane hidden">
+      <div class="pane-head">
+        <div>
+          <div class="detail-title">
+            <h1 id="detailDeviceId">--</h1>
+            <span id="detailState" class="badge">--</span>
+          </div>
+          <p id="detailEndpoint" class="muted mono"></p>
+        </div>
+        <div class="detail-actions">
+          <button id="btnReconnect" class="btn btn-ghost">重连</button>
+          <button id="btnRefreshChannels" class="btn btn-ghost">刷新通道</button>
+          <button id="btnDelete" class="btn btn-danger">删除</button>
+        </div>
+      </div>
+
+      <div id="detailError" class="detail-error hidden"></div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head"><span>连接信息</span></div>
+          <dl id="detailFacts" class="facts"></dl>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>通道定时刷新</span></div>
+          <div class="poll-form">
+            <label class="check-line"><input id="pollEnabled" type="checkbox"> 启用定时刷新</label>
+            <label class="field-inline"><span>间隔(秒)</span><input id="pollInterval" type="number" min="10"></label>
+            <label class="field-inline"><span>过期(秒)</span><input id="pollStale" type="number" min="10"></label>
+            <button id="btnSavePolling" class="btn btn-primary btn-sm">保存配置</button>
+            <span id="pollHint" class="muted"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>通道快照</span>
+          <div class="panel-tools">
+            <span id="channelMeta" class="muted mono"></span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>通道</th><th>名称</th><th>在线</th><th>信号状态</th><th>厂商状态</th><th>采集时间</th></tr></thead>
+            <tbody id="channelRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>设备事件</span>
+          <div class="panel-tools">
+            <span id="deviceSeq" class="muted mono"></span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>时间</th><th>序号</th><th>类型</th><th>原因</th><th>厂商码</th></tr></thead>
+            <tbody id="deviceEvents"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="createOverlay" class="overlay hidden">
+  <form id="createForm" class="modal">
+    <div class="modal-head">
+      <span>新建临时连接</span>
+      <button type="button" id="btnCloseCreate" class="btn btn-ghost btn-sm">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-note">连接只存在于当前进程内；POST 返回 202 后状态会异步流转。</div>
+      <div class="form-grid">
+        <label class="field"><span>设备 ID *</span><input id="fDeviceId" type="text" required placeholder="building-a-nvr-001"></label>
+        <label class="field"><span>品牌 *</span><select id="fBrand"><option value="Hikvision">Hikvision</option><option value="Dahua">Dahua</option><option value="Uniview">Uniview</option></select></label>
+        <label class="field"><span>主机 *</span><input id="fHost" type="text" required placeholder="192.168.10.21"></label>
+        <label class="field"><span>端口 *</span><input id="fPort" type="number" min="1" max="65535" value="8000" required></label>
+        <label class="field"><span>用户名 *</span><input id="fUsername" type="text" required value="admin"></label>
+        <label class="field"><span>密码 *</span><input id="fPassword" type="password" required autocomplete="off"></label>
+      </div>
+
+      <fieldset class="sub-form">
+        <legend>通道定时刷新（默认关闭）</legend>
+        <label class="check-line"><input id="fPollingEnabled" type="checkbox"> 启用</label>
+        <label class="field-inline"><span>间隔(秒)</span><input id="fPollingInterval" type="number" min="10" value="60"></label>
+        <label class="field-inline"><span>过期(秒)</span><input id="fPollingStale" type="number" min="10" value="120"></label>
+      </fieldset>
+
+      <fieldset class="sub-form">
+        <legend>Webhook（可选，创建后不可修改）</legend>
+        <label class="check-line"><input id="fWebhookEnabled" type="checkbox"> 配置 Webhook</label>
+        <label class="field"><span>URL</span><input id="fWebhookUrl" type="url" placeholder="https://example.com/nvr/events"></label>
+        <label class="field"><span>签名密钥</span><input id="fWebhookSecret" type="password" autocomplete="off"></label>
+        <div class="event-types">
+          <span>事件类型</span>
+          <label><input type="checkbox" name="whEvent" value="DeviceOnline"> DeviceOnline</label>
+          <label><input type="checkbox" name="whEvent" value="DeviceDisconnected"> DeviceDisconnected</label>
+          <label><input type="checkbox" name="whEvent" value="DeviceRecovered"> DeviceRecovered</label>
+          <label><input type="checkbox" name="whEvent" value="AuthenticationFailed"> AuthenticationFailed</label>
+          <label><input type="checkbox" name="whEvent" value="ConnectionFailed"> ConnectionFailed</label>
+          <label><input type="checkbox" name="whEvent" value="DeviceRemoved"> DeviceRemoved</label>
+        </div>
+      </fieldset>
+      <div id="createError" class="login-error"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="btnCancelCreate" class="btn btn-ghost">取消</button>
+      <button type="submit" class="btn btn-primary">提交连接</button>
+    </div>
+  </form>
+</div>
+
+<script src="/ui/app.js"></script>
+</body>
+</html>

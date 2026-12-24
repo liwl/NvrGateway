@@ -1,5 +1,8 @@
+using System.Security.Cryptography;
+using System.Text;
 using NvrGateway.Contracts;
 using NvrGateway.Core;
+using NvrGateway.Core.Security;
 
 namespace NvrGateway.Api.Middleware;
 
@@ -62,19 +65,30 @@ internal static class GatewayMiddlewareExtensions
     public static IApplicationBuilder UseNvrGatewayApiKey(this WebApplication app)
     {
         var options = app.Services.GetRequiredService<GatewayOptions>();
+        var tokens = app.Services.GetRequiredService<SessionTokenService>();
 
         app.Use(async (context, next) =>
         {
-            // ApiKey 为空时关闭鉴权，方便本机调试；对外部署时应同时启用 HTTPS。
+            // ApiKey 为空时关闭强制鉴权，方便本机调试；对外部署时应同时启用 HTTPS。
+            // 验证码与登录端点自身使用管理员凭据校验，必须放行，以便浏览器先换取短期会话令牌。
             if (!string.IsNullOrEmpty(options.ApiKey) &&
-                context.Request.Path.StartsWithSegments("/api"))
+                context.Request.Path.StartsWithSegments("/api") &&
+                !context.Request.Path.StartsWithSegments("/api/v1/auth/login") &&
+                !context.Request.Path.StartsWithSegments("/api/v1/auth/captcha"))
             {
                 var supplied = context.Request.Headers["X-Api-Key"].ToString();
-                if (!string.Equals(supplied, options.ApiKey, StringComparison.Ordinal))
+                var apiKeyValid = FixedTimeEquals(supplied, options.ApiKey);
+                var bearerValid = tokens.TryValidate(
+                    SessionTokenService.ExtractBearer(context), out _, out _);
+
+                if (!apiKeyValid && !bearerValid)
                 {
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     await context.Response.WriteAsJsonAsync(
-                        new ApiError("UNAUTHORIZED", "A valid X-Api-Key header is required.", context.TraceIdentifier));
+                        new ApiError(
+                            "UNAUTHORIZED",
+                            "A valid X-Api-Key header or session token is required.",
+                            context.TraceIdentifier));
                     return;
                 }
             }
@@ -83,5 +97,12 @@ internal static class GatewayMiddlewareExtensions
         });
 
         return app;
+    }
+
+    private static bool FixedTimeEquals(string left, string right)
+    {
+        var leftHash = SHA256.HashData(Encoding.UTF8.GetBytes(left));
+        var rightHash = SHA256.HashData(Encoding.UTF8.GetBytes(right));
+        return CryptographicOperations.FixedTimeEquals(leftHash, rightHash);
     }
 }

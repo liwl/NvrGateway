@@ -1,0 +1,9 @@
+# Docker 构建上下文为 deploy/：不要把本地密钥与脚本送进构建上下文。
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.dockerignore
+refresh-app.sh
+*.md

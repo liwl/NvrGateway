@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using NvrGateway.Core;
+using NvrGateway.Core.Security;
 
 namespace NvrGateway.Api.Configuration;
 
@@ -22,6 +23,8 @@ internal static class ServiceCollectionExtensions
         services.AddSingleton(gatewayOptions);
         services.AddSingleton<RuntimeIdentity>();
         services.AddSingleton<EphemeralSecretProtector>();
+        services.AddSingleton<SessionTokenService>();
+        services.AddSingleton<CaptchaService>();
         services.AddSingleton<SimulatedNvrAdapter>();
         services.AddSingleton<HikvisionNvrAdapter>();
         services.AddSingleton<DahuaNvrAdapter>();

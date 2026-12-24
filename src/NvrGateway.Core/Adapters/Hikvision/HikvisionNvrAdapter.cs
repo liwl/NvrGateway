@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using NvrGateway.Contracts;
 
@@ -12,7 +13,14 @@ namespace NvrGateway.Core;
 public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
 {
     private const uint GetIpParaCfgV40 = 1062;
+    private const uint GetPicCfgV30 = 1002;
     private const int MaxChannelsPerGroup = 64;
+    private const int PicCfgV30Size = 7752;
+    private const int PicCfgNameOffset = 4;
+    private const int PicCfgNameLength = 32;
+    private const int LoginInfoBufferSize = 512;
+    private const int DeviceInfoBufferSize = 1024;
+    private const int DeviceInfoCharsetOffset = 88;
 
     private readonly ConcurrentDictionary<string, HikSession> _sessions = new();
     private readonly ConcurrentDictionary<int, HikSession> _sessionsByUserId = new();
@@ -21,6 +29,12 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
     private readonly HikNative.ExceptionCallback _exceptionCallback;
     private bool _initialized;
     private bool _disposed;
+
+    static HikvisionNvrAdapter()
+    {
+        // 海康设备返回的通道名称多为 GBK/GB2312，.NET 6 需要显式注册代码页提供程序。
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    }
 
     public HikvisionNvrAdapter(ILogger<HikvisionNvrAdapter> logger)
     {
@@ -42,26 +56,41 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
         {
             EnsureInitialized();
 
-            var deviceInfo = HikDeviceInfoV30.Create();
-            var userId = HikNative.NET_DVR_Login_V30(
-                request.Host,
-                request.Port,
-                request.Username,
-                request.Password,
-                ref deviceInfo);
-
-            if (userId < 0)
+            // 使用 V40 同步登录：V40 登录结构体前缀与 V30 一致，但支持新固件要求的登录版本协商，
+            // 老版本 SDK 登录新摄像机（固件 5.x 及以上）会返回 HIK_155。
+            var loginInfoBuffer = Marshal.AllocHGlobal(LoginInfoBufferSize);
+            var deviceInfoBuffer = Marshal.AllocHGlobal(DeviceInfoBufferSize);
+            try
             {
-                var error = HikNative.NET_DVR_GetLastError();
-                return Task.FromResult(LoginFailed(error));
+                ZeroMemory(loginInfoBuffer, LoginInfoBufferSize);
+                ZeroMemory(deviceInfoBuffer, DeviceInfoBufferSize);
+
+                WriteFixedString(loginInfoBuffer, 0, request.Host, 129);
+                Marshal.WriteInt16(loginInfoBuffer, 130, checked((short)request.Port));
+                WriteFixedString(loginInfoBuffer, 132, request.Username, 64);
+                WriteFixedString(loginInfoBuffer, 196, request.Password, 64);
+
+                var userId = HikNative.NET_DVR_Login_V40(loginInfoBuffer, deviceInfoBuffer);
+                if (userId < 0)
+                {
+                    var error = HikNative.NET_DVR_GetLastError();
+                    return Task.FromResult(LoginFailed(error));
+                }
+
+                var deviceInfo = Marshal.PtrToStructure<HikDeviceInfoV30>(deviceInfoBuffer);
+                var charset = Marshal.ReadByte(deviceInfoBuffer, DeviceInfoCharsetOffset);
+                var token = Guid.NewGuid().ToString("N");
+                var session = new HikSession(token, userId, deviceInfo, ResolveNameEncoding(charset));
+                _sessions[token] = session;
+                _sessionsByUserId[userId] = session;
+
+                return Task.FromResult(new AdapterLoginResult(true, false, token, null));
             }
-
-            var token = Guid.NewGuid().ToString("N");
-            var session = new HikSession(token, userId, deviceInfo);
-            _sessions[token] = session;
-            _sessionsByUserId[userId] = session;
-
-            return Task.FromResult(new AdapterLoginResult(true, false, token, null));
+            finally
+            {
+                Marshal.FreeHGlobal(loginInfoBuffer);
+                Marshal.FreeHGlobal(deviceInfoBuffer);
+            }
         }
         catch (Exception exception) when (IsSdkLoadException(exception))
         {
@@ -226,7 +255,7 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
             var online = state.SignalState == 0 && state.HardwareState == 0;
             channels.Add(new NvrChannelStatus(
                 channelNo,
-                null,
+                ReadChannelName(session, channelNo),
                 online,
                 online ? SignalStatus.Normal : SignalStatus.VideoLoss,
                 $"HIK_SIGNAL_{state.SignalState}_HARDWARE_{state.HardwareState}",
@@ -290,7 +319,7 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
 
                     channels.Add(new NvrChannelStatus(
                         channelNo,
-                        null,
+                        ReadChannelName(session, channelNo),
                         enabled,
                         enabled ? SignalStatus.Normal : SignalStatus.Offline,
                         enabled ? "HIK_IP_CHANNEL_ENABLED" : "HIK_IP_CHANNEL_DISABLED_OR_OFFLINE",
@@ -310,6 +339,75 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// 读取单个通道的图像参数配置并提取通道名称。名称只用于展示，读取失败不影响通道状态。
+    /// </summary>
+    private string? ReadChannelName(HikSession session, int channelNo)
+    {
+        var configSize = PicCfgV30Size;
+        var configBuffer = Marshal.AllocHGlobal(configSize);
+        try
+        {
+            ZeroMemory(configBuffer, configSize);
+            Marshal.WriteInt32(configBuffer, configSize);
+            uint bytesReturned = 0;
+
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    session.UserId,
+                    GetPicCfgV30,
+                    channelNo,
+                    configBuffer,
+                    (uint)configSize,
+                    ref bytesReturned))
+            {
+                return null;
+            }
+
+            var nameBytes = new byte[PicCfgNameLength];
+            Marshal.Copy(IntPtr.Add(configBuffer, PicCfgNameOffset), nameBytes, 0, PicCfgNameLength);
+            var terminator = Array.IndexOf(nameBytes, (byte)0);
+            var length = terminator < 0 ? nameBytes.Length : terminator;
+            if (length == 0)
+            {
+                return null;
+            }
+
+            var name = session.NameEncoding.GetString(nameBytes, 0, length).Trim();
+            return name.Length == 0 ? null : name;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(configBuffer);
+        }
+    }
+
+    private static void ZeroMemory(IntPtr buffer, int size)
+    {
+        var zeros = new byte[size];
+        Marshal.Copy(zeros, 0, buffer, size);
+    }
+
+    private static void WriteFixedString(IntPtr buffer, int offset, string value, int maxLength)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value);
+        var length = Math.Min(bytes.Length, maxLength - 1);
+        if (length > 0)
+        {
+            Marshal.Copy(bytes, 0, IntPtr.Add(buffer, offset), length);
+        }
+    }
+
+    private static Encoding ResolveNameEncoding(byte charset)
+        => charset switch
+        {
+            // 6=UTF-8；3=Big5；4=Shift_JIS；5=EUC-KR；0/1/2 及其它老设备默认按 GBK 解码。
+            6 => Encoding.UTF8,
+            3 => Encoding.GetEncoding(950),
+            4 => Encoding.GetEncoding(932),
+            5 => Encoding.GetEncoding(949),
+            _ => Encoding.GetEncoding(936)
+        };
 
     private HikSession GetSession(string sessionToken)
     {
@@ -351,6 +449,14 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
     private static AdapterLoginResult LoginFailed(uint error)
     {
         var authenticationFailed = error is 1 or 2 or 153;
+        var message = error switch
+        {
+            1 or 2 or 153 => "Hikvision rejected the supplied credentials.",
+            7 => "Hikvision device is unreachable.",
+            155 => "Hikvision SDK version is too low for this device.",
+            _ => "Hikvision login failed."
+        };
+
         return new AdapterLoginResult(
             false,
             authenticationFailed,
@@ -359,9 +465,7 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
                 authenticationFailed
                     ? "CONNECTION_AUTHENTICATION_FAILED"
                     : "VENDOR_OPERATION_FAILED",
-                authenticationFailed
-                    ? "Hikvision rejected the supplied credentials."
-                    : "Hikvision login failed.",
+                message,
                 $"HIK_{error}"));
     }
 
@@ -392,16 +496,18 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
 
     private sealed class HikSession
     {
-        public HikSession(string token, int userId, HikDeviceInfoV30 deviceInfo)
+        public HikSession(string token, int userId, HikDeviceInfoV30 deviceInfo, Encoding nameEncoding)
         {
             Token = token;
             UserId = userId;
             DeviceInfo = deviceInfo;
+            NameEncoding = nameEncoding;
         }
 
         public string Token { get; }
         public int UserId { get; }
         public HikDeviceInfoV30 DeviceInfo { get; }
+        public Encoding NameEncoding { get; }
         public volatile bool Connected = true;
         public string? LastVendorCode;
     }
@@ -423,13 +529,10 @@ internal static class HikNative
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool NET_DVR_Cleanup();
 
-    [DllImport(Library, CharSet = CharSet.Ansi, CallingConvention = CallingConvention.StdCall)]
-    internal static extern int NET_DVR_Login_V30(
-        string host,
-        int port,
-        string username,
-        string password,
-        ref HikDeviceInfoV30 deviceInfo);
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    internal static extern int NET_DVR_Login_V40(
+        IntPtr loginInfo,
+        IntPtr deviceInfo);
 
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
     [return: MarshalAs(UnmanagedType.Bool)]

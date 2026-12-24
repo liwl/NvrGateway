@@ -5,6 +5,7 @@ internal static class EndpointRouteBuilderExtensions
 {
     public static IEndpointRouteBuilder MapNvrGatewayEndpoints(this IEndpointRouteBuilder endpoints)
     {
+        endpoints.MapAuthEndpoints();
         endpoints.MapRuntimeEndpoints();
         endpoints.MapConnectionEndpoints();
         endpoints.MapEventEndpoints();
