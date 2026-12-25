@@ -40,11 +40,6 @@
     <span class="sep">/</span>
     <span class="brand-sub">运维台</span>
   </div>
-  <nav class="nav-tabs" aria-label="功能切换">
-    <button type="button" id="btnNavOps" class="nav-tab active" data-view="ops">运维台</button>
-    <button type="button" id="btnNavConfig" class="nav-tab" data-view="config">设备配置</button>
-    <button type="button" id="btnNavAudit" class="nav-tab" data-view="audit">审计日志</button>
-  </nav>
   <div class="top-meta">
     <span class="meta-chip" id="chipInstance" title="当前服务实例 ID">实例 --</span>
     <span class="meta-chip" id="chipMode">--</span>
@@ -60,8 +55,8 @@
 
 <div id="errorBar" class="error-bar hidden"></div>
 
-<main id="layout" class="layout">
-  <aside id="sidebar" class="sidebar">
+<main class="layout">
+  <aside class="sidebar">
     <div class="side-head">
       <div class="side-title">连接会话 <span id="sideCount" class="count">0</span></div>
       <button id="btnNew" class="btn btn-primary btn-sm">新建</button>
@@ -165,6 +160,61 @@
 
       <div class="panel">
         <div class="panel-head">
+          <span>设备配置</span>
+          <span id="configHint" class="muted panel-hint">通过当前连接会话写入设备，仅 Online 状态可用</span>
+        </div>
+        <div class="config-body">
+          <div class="config-grid">
+            <div class="sub-form">
+              <div class="sub-form-title">设置通道名称</div>
+              <div class="config-fields">
+                <label class="field-inline"><span>通道号 *</span><input id="cfgChnNo" type="number" min="1" value="1"></label>
+                <label class="field-inline field-grow"><span>通道名称 *</span><input id="cfgChnName" type="text" placeholder="新通道名称" autocomplete="off"></label>
+                <button type="button" id="btnSetChannelName" class="btn btn-primary btn-sm">写入名称</button>
+              </div>
+              <div id="cfgNameResult" class="write-result"></div>
+            </div>
+            <div class="sub-form">
+              <div class="sub-form-title">设备校时</div>
+              <div class="form-note">以网关当前 UTC 时间为基准，按设备时区换算后写入并回读校验；不修改时区、NTP 或夏令时配置。</div>
+              <div class="config-actions">
+                <button type="button" id="btnAdjustTime" class="btn btn-primary btn-sm">执行校时</button>
+                <span id="cfgTimeResult" class="write-result"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-form">
+            <div class="sub-form-title">
+              <span>配置通道录像计划（整周完整替换；全天优先，未列日期不录像）</span>
+              <button type="button" id="btnAddSegment" class="btn btn-ghost btn-sm">添加分段</button>
+            </div>
+            <div class="config-fields">
+              <label class="field-inline"><span>通道号 *</span><input id="cfgRecChnNo" type="number" min="1" value="1"></label>
+              <label class="field-inline"><span>录像开关 *</span>
+                <select id="cfgRecEnabled">
+                  <option value="1">按计划录像</option>
+                  <option value="0">关闭录像</option>
+                </select>
+              </label>
+            </div>
+            <div id="recordAllDayGrid" class="day-grid"></div>
+            <div class="sub-form-title sched-head">
+              <span>分段录像（HH:MM，结束允许 24:00，同一天不得重叠，最多 8 段）</span>
+            </div>
+            <div id="recordSchedRows" class="sched-rows">
+              <div class="empty-note muted">暂无分段；全天录像优先。</div>
+            </div>
+            <div class="config-actions">
+              <button type="button" id="btnSaveRecord" class="btn btn-primary btn-sm">写入录像计划</button>
+              <span id="cfgRecordResult" class="write-result"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
           <span>设备事件</span>
           <div class="panel-tools">
             <span id="deviceSeq" class="muted mono"></span>
@@ -175,162 +225,6 @@
             <thead><tr><th>时间</th><th>序号</th><th>类型</th><th>原因</th><th>厂商码</th></tr></thead>
             <tbody id="deviceEvents"></tbody>
           </table>
-        </div>
-      </div>
-    </div>
-
-    <div id="configPane" class="pane hidden">
-      <div class="pane-head">
-        <div>
-          <h1>设备配置写入</h1>
-          <p class="muted">经兼容接口 <span class="mono">POST /itos/v2/ConfigProxy?cmdType=...</span> 写入设备，不进入连接会话；受 <span class="mono">NvrGateway:EnableDeviceWrites</span> 开关与写操作鉴权、并发、审计约束。</p>
-        </div>
-        <button id="btnConfigToAudit" class="btn btn-ghost">查看审计日志</button>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <span>设备信息 devInfo</span>
-          <span class="muted panel-hint">仅保存在当前表单内存</span>
-        </div>
-        <div class="form-grid form-grid-3 config-device">
-          <label class="field"><span>设备类型 devType *</span>
-            <select id="cfgDevType">
-              <option value="0">0 · 海康</option>
-              <option value="1">1 · 大华</option>
-              <option value="51">51 · 大华 OEM</option>
-              <option value="59">59 · 宇视</option>
-            </select>
-          </label>
-          <label class="field"><span>设备 IP / 主机 devIp *</span><input id="cfgDevIp" type="text" placeholder="192.168.10.21" autocomplete="off"></label>
-          <label class="field"><span>端口 devPort *</span><input id="cfgDevPort" type="number" min="1" max="65535" value="8000"></label>
-          <label class="field"><span>用户名 devUser *</span><input id="cfgDevUser" type="text" value="admin" autocomplete="off"></label>
-          <label class="field"><span>密码 devPwd *</span><input id="cfgDevPwd" type="password" autocomplete="new-password"></label>
-          <label class="field"><span>写操作 X-Api-Key（可选）</span><input id="cfgApiKey" type="password" autocomplete="off" placeholder="留空使用登录会话令牌"></label>
-        </div>
-        <div class="form-note config-note">写请求填写了 X-Api-Key 时使用该请求头，留空时使用当前登录会话的 Bearer 令牌。每次写入提交后密码与 X-Api-Key 输入框立即清空，不写入浏览器存储、URL 或日志。</div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <span>设置通道名称 · SetChannelNameRequest</span>
-        </div>
-        <div class="config-body">
-          <div class="form-grid form-grid-3">
-            <label class="field"><span>通道号 chnNo *</span><input id="cfgNameChnNo" type="number" min="1" value="1"></label>
-            <label class="field"><span>码流标识 streamId（可空）</span><input id="cfgNameStreamId" type="text" autocomplete="off"></label>
-            <label class="field"><span>通道名称 chnName *</span><input id="cfgNameValue" type="text" placeholder="新通道名称" autocomplete="off"></label>
-          </div>
-          <div class="config-actions">
-            <button type="button" id="btnSubmitName" class="btn btn-primary">写入通道名称</button>
-            <span id="cfgNameResult" class="write-result"></span>
-          </div>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <span>设备校时 · AdjustTimeRequest</span>
-        </div>
-        <div class="config-body">
-          <div class="form-note">以网关当前 UTC 时间为基准，由服务端按设备本地时区换算后写入并回读校验；不修改时区、NTP 或夏令时配置。</div>
-          <div class="config-actions">
-            <button type="button" id="btnSubmitTime" class="btn btn-primary">执行校时</button>
-            <span id="cfgTimeResult" class="write-result"></span>
-          </div>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <span>配置通道录像计划 · ConfigRecordSched</span>
-          <span class="muted panel-hint">整周完整替换</span>
-        </div>
-        <div class="config-body">
-          <div class="form-grid form-grid-3">
-            <label class="field"><span>通道号 chnNo *</span><input id="cfgRecChnNo" type="number" min="1" value="1"></label>
-            <label class="field"><span>码流标识 streamId（可空）</span><input id="cfgRecStreamId" type="text" autocomplete="off"></label>
-            <label class="field"><span>录像开关 record *</span>
-              <select id="cfgRecEnabled">
-                <option value="1">1 · 按计划录像</option>
-                <option value="0">0 · 关闭录像</option>
-              </select>
-            </label>
-          </div>
-          <div class="sub-form">
-            <div class="sub-form-title">全天录像 recordAllDayList（同一天勾选全天后忽略该日分段）</div>
-            <div id="recordAllDayGrid" class="day-grid"></div>
-          </div>
-          <div class="sub-form">
-            <div class="sub-form-title">
-              <span>分段录像 recordSchedList（HH:MM，结束允许 24:00，同一天不得重叠）</span>
-              <button type="button" id="btnAddSegment" class="btn btn-ghost btn-sm">添加分段</button>
-            </div>
-            <div id="recordSchedRows" class="sched-rows">
-              <div class="empty-note muted">暂无分段；同一天最多 8 段，全天录像优先。</div>
-            </div>
-          </div>
-          <div class="config-actions">
-            <button type="button" id="btnSubmitRecord" class="btn btn-primary">写入录像计划</button>
-            <span id="cfgRecordResult" class="write-result"></span>
-          </div>
-        </div>
-      </div>
-      <div class="form-note">日期编号 dayOfWeek：0=周日、1=周一、2=周二、3=周三、4=周四、5=周五、6=周六。请求为整周完整替换，未勾选全天且无分段的日期按不录像处理。</div>
-    </div>
-
-    <div id="auditPane" class="pane hidden">
-      <div class="pane-head">
-        <div>
-          <h1>写操作审计日志</h1>
-          <p class="muted">查询 <span class="mono">GET /api/v1/audit-logs</span>；记录仅保存在服务内存，重启或实例变化后清空，不包含密码、API Key 或令牌原文。</p>
-        </div>
-        <button id="btnAuditRefresh" class="btn btn-ghost">刷新审计</button>
-      </div>
-      <div class="panel">
-        <div class="audit-filters">
-          <label class="field-inline"><span>命令 cmdType</span>
-            <select id="auditCmdType">
-              <option value="">全部</option>
-              <option value="SetChannelNameRequest">SetChannelNameRequest</option>
-              <option value="AdjustTimeRequest">AdjustTimeRequest</option>
-              <option value="ConfigRecordSched">ConfigRecordSched</option>
-            </select>
-          </label>
-          <label class="field-inline"><span>设备 IP</span><input id="auditDevIp" type="text" placeholder="192.168.10.21" autocomplete="off"></label>
-          <label class="field-inline"><span>devType</span><input id="auditDevType" type="number" placeholder="0" min="0"></label>
-          <label class="field-inline"><span>devPort</span><input id="auditDevPort" type="number" placeholder="8000" min="1" max="65535"></label>
-          <label class="field-inline"><span>开始</span><input id="auditFrom" type="datetime-local"></label>
-          <label class="field-inline"><span>结束</span><input id="auditTo" type="datetime-local"></label>
-          <label class="field-inline"><span>每页</span>
-            <select id="auditPageSize">
-              <option value="20">20</option>
-              <option value="50" selected>50</option>
-              <option value="100">100</option>
-              <option value="200">200</option>
-            </select>
-          </label>
-          <button id="btnAuditQuery" class="btn btn-primary btn-sm">查询</button>
-          <button id="btnAuditReset" class="btn btn-ghost btn-sm">重置</button>
-        </div>
-        <div id="auditMeta" class="audit-meta muted">尚未查询</div>
-        <div class="table-wrap audit-table-wrap">
-          <table class="data-table audit-table">
-            <thead>
-              <tr>
-                <th>时间</th><th>序号</th><th>cmdType</th><th>主体</th><th>设备</th><th>通道</th>
-                <th>结果</th><th>错误信息</th><th>厂商码</th><th>HTTP</th><th>耗时(ms)</th><th>摘要</th><th>traceId</th>
-              </tr>
-            </thead>
-            <tbody id="auditRows">
-              <tr class="empty-row"><td colspan="13">点击「查询」加载审计记录</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="pager">
-          <button id="btnAuditPrev" class="btn btn-ghost btn-sm" disabled>上一页</button>
-          <span id="auditPageInfo" class="muted mono">第 1 / 1 页</span>
-          <button id="btnAuditNext" class="btn btn-ghost btn-sm" disabled>下一页</button>
         </div>
       </div>
     </div>

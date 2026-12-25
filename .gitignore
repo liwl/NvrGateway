@@ -5,6 +5,7 @@ obj/
 *.user
 *.suo
 *.log
+logs/
 TestResults/
 artifacts/
 # 厂商 SDK 二进制（海康/大华/宇视），保留说明文档

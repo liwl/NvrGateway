@@ -2,6 +2,7 @@ using NvrGateway.Api.Configuration;
 using NvrGateway.Api.Diagnostics;
 using NvrGateway.Api.Endpoints;
 using NvrGateway.Api.Middleware;
+using Serilog;
 
 // 容器 HEALTHCHECK 模式：只做一次 HTTP 探测后退出，不启动 Web 主机、不读取业务配置。
 if (args.Length > 0 && string.Equals(args[0], "--healthcheck", StringComparison.Ordinal))
@@ -11,6 +12,10 @@ if (args.Length > 0 && string.Equals(args[0], "--healthcheck", StringComparison.
 }
 
 var builder = WebApplication.CreateBuilder(args);
+
+// 日志通过 Serilog 输出到控制台与按天滚动文件（路径与保留策略见 appsettings.json 的 Serilog 节点）。
+builder.Host.UseSerilog((context, configuration) =>
+    configuration.ReadFrom.Configuration(context.Configuration));
 
 // 注册无状态 NVR 网关的领域服务、适配器和后台任务。
 builder.Services.AddNvrGateway(builder.Configuration);

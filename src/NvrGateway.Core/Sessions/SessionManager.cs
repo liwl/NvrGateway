@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using NvrGateway.Contracts;
@@ -330,6 +331,314 @@ public sealed class SessionManager
         }
 
         return GetStatusSnapshot(session);
+    }
+
+    /// <summary>
+    /// 修改目标通道名称：使用当前在线连接会话，先确认通道存在，写入后由适配器回读校验，
+    /// 并同步更新通道快照中的名称。
+    /// </summary>
+    public async Task<ChannelNameResponse> UpdateChannelNameAsync(
+        string deviceId,
+        int channelNo,
+        UpdateChannelNameRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (channelNo <= 0)
+        {
+            throw ValidationError("channelNo must be greater than 0.");
+        }
+
+        var name = (request?.Name ?? string.Empty).Trim();
+        if (name.Length == 0)
+        {
+            throw ValidationError("name is required.");
+        }
+
+        var session = GetSession(deviceId);
+        var started = Stopwatch.StartNew();
+        await session.OperationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var token = GetOnlineToken(session);
+            using var timeout = CreateOperationTimeout(cancellationToken);
+            var adapter = _adapterFactory.Get(session.Brand);
+
+            try
+            {
+                await EnsureChannelExistsAsync(adapter, token, session, channelNo, timeout.Token);
+
+                var result = await adapter.SetChannelNameAsync(
+                    token, session.Host, channelNo, name, timeout.Token);
+                if (!result.Success)
+                {
+                    var error = result.Error ?? new ConnectionError(
+                        "VENDOR_OPERATION_FAILED",
+                        "The channel name update failed.");
+                    LogConfigFailure(
+                        "channel name update", session, channelNo, error, started.ElapsedMilliseconds, null);
+                    throw ToConfigException(error);
+                }
+
+                lock (session.Sync)
+                {
+                    if (session.Channels.Any(channel => channel.ChannelNo == channelNo))
+                    {
+                        session.Channels = session.Channels
+                            .Select(channel => channel.ChannelNo == channelNo
+                                ? channel with { Name = name, ObservedAt = DateTimeOffset.UtcNow }
+                                : channel)
+                            .ToArray();
+                    }
+                }
+
+                _logger.LogInformation(
+                    "Channel name updated: deviceId={DeviceId} brand={Brand} channelNo={ChannelNo} name={ChannelName} elapsedMs={ElapsedMs}",
+                    session.DeviceId,
+                    session.Brand,
+                    channelNo,
+                    name,
+                    started.ElapsedMilliseconds);
+
+                return new ChannelNameResponse(
+                    _identity.InstanceId,
+                    session.DeviceId,
+                    channelNo,
+                    name,
+                    DateTimeOffset.UtcNow);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_TIMEOUT",
+                    "The channel name update timed out.");
+                LogConfigFailure(
+                    "channel name update", session, channelNo, error, started.ElapsedMilliseconds, null);
+                throw new GatewayException(
+                    StatusCodes.Status504GatewayTimeout,
+                    error.Code,
+                    error.Message);
+            }
+            catch (GatewayException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_FAILED",
+                    "The channel name update failed.");
+                LogConfigException(
+                    "channel name update", session, channelNo, exception, started.ElapsedMilliseconds);
+                throw new GatewayException(
+                    StatusCodes.Status502BadGateway,
+                    error.Code,
+                    error.Message);
+            }
+        }
+        finally
+        {
+            session.OperationGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 设备校时：以网关当前 UTC 时间为基准，由适配器换算设备本地时间后写入并回读校验；
+    /// 不修改时区、NTP 或夏令时配置。
+    /// </summary>
+    public async Task<TimeAdjustResponse> AdjustDeviceTimeAsync(
+        string deviceId,
+        CancellationToken cancellationToken)
+    {
+        var session = GetSession(deviceId);
+        var started = Stopwatch.StartNew();
+        await session.OperationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var token = GetOnlineToken(session);
+            using var timeout = CreateOperationTimeout(cancellationToken);
+            var adapter = _adapterFactory.Get(session.Brand);
+
+            try
+            {
+                var gatewayUtcNow = DateTimeOffset.UtcNow;
+                var result = await adapter.AdjustTimeAsync(
+                    token, session.Host, gatewayUtcNow, timeout.Token);
+                if (!result.Success)
+                {
+                    var error = result.Error ?? new ConnectionError(
+                        "VENDOR_OPERATION_FAILED",
+                        "The device time adjustment failed.");
+                    LogTimeAdjustFailure(session, result, error, started.ElapsedMilliseconds);
+                    throw ToConfigException(error);
+                }
+
+                _logger.LogInformation(
+                    "Device time adjusted: deviceId={DeviceId} brand={Brand} gatewayUtc={GatewayUtc:O} deviceBefore={DeviceBefore:O} writeTarget={WriteTarget:O} deviceAfter={DeviceAfter:O} skewSeconds={SkewSeconds:0.###} elapsedMs={ElapsedMs}",
+                    session.DeviceId,
+                    session.Brand,
+                    gatewayUtcNow,
+                    result.DeviceTimeBefore,
+                    result.WriteTarget,
+                    result.DeviceTimeAfter,
+                    result.Skew?.TotalSeconds,
+                    started.ElapsedMilliseconds);
+
+                return new TimeAdjustResponse(
+                    _identity.InstanceId,
+                    session.DeviceId,
+                    gatewayUtcNow,
+                    result.DeviceTimeBefore,
+                    result.WriteTarget,
+                    result.DeviceTimeAfter,
+                    result.Skew?.TotalSeconds,
+                    DateTimeOffset.UtcNow);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_TIMEOUT",
+                    "The device time adjustment timed out.");
+                LogConfigFailure(
+                    "device time adjustment", session, null, error, started.ElapsedMilliseconds, null);
+                throw new GatewayException(
+                    StatusCodes.Status504GatewayTimeout,
+                    error.Code,
+                    error.Message);
+            }
+            catch (GatewayException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_FAILED",
+                    "The device time adjustment failed.");
+                LogConfigException(
+                    "device time adjustment", session, null, exception, started.ElapsedMilliseconds);
+                throw new GatewayException(
+                    StatusCodes.Status502BadGateway,
+                    error.Code,
+                    error.Message);
+            }
+        }
+        finally
+        {
+            session.OperationGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 配置目标通道录像计划：请求对整周做完整替换，校验通过后使用当前在线会话写入，
+    /// 写后由适配器回读并确认与请求语义一致。
+    /// </summary>
+    public async Task<RecordScheduleResponse> UpdateRecordScheduleAsync(
+        string deviceId,
+        int channelNo,
+        UpdateRecordScheduleRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (channelNo <= 0)
+        {
+            throw ValidationError("channelNo must be greater than 0.");
+        }
+
+        var plan = BuildRecordPlan(request ?? new UpdateRecordScheduleRequest());
+        var session = GetSession(deviceId);
+        var started = Stopwatch.StartNew();
+        await session.OperationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var token = GetOnlineToken(session);
+            using var timeout = CreateOperationTimeout(cancellationToken);
+            var adapter = _adapterFactory.Get(session.Brand);
+
+            try
+            {
+                await EnsureChannelExistsAsync(adapter, token, session, channelNo, timeout.Token);
+
+                var result = await adapter.SetRecordScheduleAsync(
+                    token, session.Host, channelNo, plan, timeout.Token);
+                if (!result.Success)
+                {
+                    var error = result.Error ?? new ConnectionError(
+                        "VENDOR_OPERATION_FAILED",
+                        "The record schedule update failed.");
+                    LogConfigFailure(
+                        "record schedule update",
+                        session,
+                        channelNo,
+                        error,
+                        started.ElapsedMilliseconds,
+                        RecordScheduleRules.Describe(plan));
+                    throw ToConfigException(error);
+                }
+
+                var canonical = RecordScheduleRules.Canonicalize(plan);
+                var days = canonical.Days
+                    .Select(day => new RecordScheduleDayResponse(
+                        day.AllDay,
+                        day.Segments
+                            .Select(segment => new RecordScheduleSegmentResponse(
+                                RecordScheduleRules.FormatTimeOfDay(segment.StartMinute),
+                                RecordScheduleRules.FormatTimeOfDay(segment.EndMinute)))
+                            .ToArray()))
+                    .ToArray();
+
+                _logger.LogInformation(
+                    "Record schedule updated: deviceId={DeviceId} brand={Brand} channelNo={ChannelNo} schedule={RecordSchedule} elapsedMs={ElapsedMs}",
+                    session.DeviceId,
+                    session.Brand,
+                    channelNo,
+                    RecordScheduleRules.Describe(plan),
+                    started.ElapsedMilliseconds);
+
+                return new RecordScheduleResponse(
+                    _identity.InstanceId,
+                    session.DeviceId,
+                    channelNo,
+                    canonical.RecordEnabled,
+                    days,
+                    DateTimeOffset.UtcNow);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_TIMEOUT",
+                    "The record schedule update timed out.");
+                LogConfigFailure(
+                    "record schedule update",
+                    session,
+                    channelNo,
+                    error,
+                    started.ElapsedMilliseconds,
+                    RecordScheduleRules.Describe(plan));
+                throw new GatewayException(
+                    StatusCodes.Status504GatewayTimeout,
+                    error.Code,
+                    error.Message);
+            }
+            catch (GatewayException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_FAILED",
+                    "The record schedule update failed.");
+                LogConfigException(
+                    "record schedule update", session, channelNo, exception, started.ElapsedMilliseconds);
+                throw new GatewayException(
+                    StatusCodes.Status502BadGateway,
+                    error.Code,
+                    error.Message);
+            }
+        }
+        finally
+        {
+            session.OperationGate.Release();
+        }
     }
 
     internal async Task ConnectFromQueueAsync(
@@ -803,6 +1112,214 @@ public sealed class SessionManager
             session.Channels.Count,
             session.Channels.ToArray(),
             session.LastRefreshError);
+    }
+
+    private static string GetOnlineToken(RuntimeSession session)
+    {
+        lock (session.Sync)
+        {
+            if (session.Removed ||
+                session.State != ConnectionState.Online ||
+                session.AdapterSessionToken is null)
+            {
+                throw new GatewayException(
+                    StatusCodes.Status409Conflict,
+                    "CONNECTION_NOT_ONLINE",
+                    "The device must be online before settings can be changed.");
+            }
+
+            return session.AdapterSessionToken;
+        }
+    }
+
+    private CancellationTokenSource CreateOperationTimeout(CancellationToken cancellationToken)
+    {
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.OperationTimeoutSeconds)));
+        return timeout;
+    }
+
+    private static async Task EnsureChannelExistsAsync(
+        INvrAdapter adapter,
+        string token,
+        RuntimeSession session,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        var channels = await adapter.GetChannelsAsync(token, session.Host, cancellationToken);
+        if (channels.All(channel => channel.ChannelNo != channelNo))
+        {
+            throw new GatewayException(
+                StatusCodes.Status404NotFound,
+                "CHANNEL_NOT_FOUND",
+                $"The channel {channelNo} does not exist on the device.",
+                new { channelNo });
+        }
+    }
+
+    private static RecordSchedulePlan BuildRecordPlan(UpdateRecordScheduleRequest request)
+    {
+        if (!request.RecordEnabled)
+        {
+            return RecordScheduleRules.CreateEmpty();
+        }
+
+        if (request.Days is null || request.Days.Count != RecordScheduleRules.DaysPerWeek)
+        {
+            throw ValidationError(
+                $"days must contain exactly {RecordScheduleRules.DaysPerWeek} entries (index 0=Sunday, 6=Saturday).");
+        }
+
+        var days = new RecordScheduleDay[RecordScheduleRules.DaysPerWeek];
+        for (var dayIndex = 0; dayIndex < RecordScheduleRules.DaysPerWeek; dayIndex++)
+        {
+            var dayConfig = request.Days[dayIndex];
+            if (dayConfig is null)
+            {
+                throw ValidationError($"days[{dayIndex}] is required.");
+            }
+
+            if (dayConfig.AllDay)
+            {
+                days[dayIndex] = RecordScheduleRules.NormalizeDay(
+                    new RecordScheduleDay(true, Array.Empty<RecordScheduleSegment>()));
+                continue;
+            }
+
+            var segmentConfigs = dayConfig.Segments ?? new List<RecordScheduleSegmentConfig?>();
+            if (segmentConfigs.Count > RecordScheduleRules.MaxSegmentsPerDay)
+            {
+                throw ValidationError(
+                    $"days[{dayIndex}].segments must contain at most {RecordScheduleRules.MaxSegmentsPerDay} entries.");
+            }
+
+            var segments = new List<RecordScheduleSegment>(segmentConfigs.Count);
+            for (var segmentIndex = 0; segmentIndex < segmentConfigs.Count; segmentIndex++)
+            {
+                var segmentConfig = segmentConfigs[segmentIndex];
+                if (segmentConfig is null)
+                {
+                    throw ValidationError($"days[{dayIndex}].segments[{segmentIndex}] is required.");
+                }
+
+                if (!RecordScheduleRules.TryParseTimeOfDay(
+                        segmentConfig.Start, allowEndOfDay: false, out var startMinute))
+                {
+                    throw ValidationError(
+                        $"days[{dayIndex}].segments[{segmentIndex}].start must be HH:MM between 00:00 and 23:59.");
+                }
+
+                if (!RecordScheduleRules.TryParseTimeOfDay(
+                        segmentConfig.End, allowEndOfDay: true, out var endMinute))
+                {
+                    throw ValidationError(
+                        $"days[{dayIndex}].segments[{segmentIndex}].end must be HH:MM between 00:00 and 24:00.");
+                }
+
+                if (startMinute >= endMinute)
+                {
+                    throw ValidationError(
+                        $"days[{dayIndex}].segments[{segmentIndex}] must satisfy start < end.");
+                }
+
+                segments.Add(new RecordScheduleSegment(startMinute, endMinute));
+            }
+
+            var ordered = segments
+                .OrderBy(segment => segment.StartMinute)
+                .ThenBy(segment => segment.EndMinute)
+                .ToArray();
+            for (var index = 1; index < ordered.Length; index++)
+            {
+                if (ordered[index].StartMinute < ordered[index - 1].EndMinute)
+                {
+                    throw ValidationError($"days[{dayIndex}].segments must not overlap.");
+                }
+            }
+
+            days[dayIndex] = RecordScheduleRules.NormalizeDay(
+                new RecordScheduleDay(false, ordered));
+        }
+
+        return new RecordSchedulePlan(true, days);
+    }
+
+    private static GatewayException ValidationError(string message)
+        => new(StatusCodes.Status400BadRequest, "VALIDATION_ERROR", message);
+
+    private static GatewayException ToConfigException(ConnectionError error)
+    {
+        var statusCode = error.Code switch
+        {
+            "CHANNEL_NOT_FOUND" => StatusCodes.Status404NotFound,
+            "INVALID_CHANNEL_NAME" => StatusCodes.Status400BadRequest,
+            "VENDOR_NOT_SUPPORTED" => StatusCodes.Status501NotImplemented,
+            "VENDOR_OPERATION_TIMEOUT" => StatusCodes.Status504GatewayTimeout,
+            _ => StatusCodes.Status502BadGateway
+        };
+
+        object? details = string.IsNullOrEmpty(error.VendorCode)
+            ? null
+            : new { vendorCode = error.VendorCode };
+        return new GatewayException(statusCode, error.Code, error.Message, details);
+    }
+
+    private void LogConfigFailure(
+        string operation,
+        RuntimeSession session,
+        int? channelNo,
+        ConnectionError error,
+        long elapsedMs,
+        string? summary)
+    {
+        _logger.LogWarning(
+            "Device config {Operation} failed: deviceId={DeviceId} brand={Brand} channelNo={ChannelNo} errorCode={ErrorCode} vendorCode={VendorCode} errorMessage={ErrorMessage} summary={Summary} elapsedMs={ElapsedMs}",
+            operation,
+            session.DeviceId,
+            session.Brand,
+            channelNo,
+            error.Code,
+            error.VendorCode,
+            error.Message,
+            summary,
+            elapsedMs);
+    }
+
+    private void LogTimeAdjustFailure(
+        RuntimeSession session,
+        AdapterTimeAdjustResult result,
+        ConnectionError error,
+        long elapsedMs)
+    {
+        _logger.LogWarning(
+            "Device time adjustment failed: deviceId={DeviceId} brand={Brand} errorCode={ErrorCode} vendorCode={VendorCode} errorMessage={ErrorMessage} deviceBefore={DeviceBefore} writeTarget={WriteTarget} deviceAfter={DeviceAfter} skewSeconds={SkewSeconds} elapsedMs={ElapsedMs}",
+            session.DeviceId,
+            session.Brand,
+            error.Code,
+            error.VendorCode,
+            error.Message,
+            result.DeviceTimeBefore,
+            result.WriteTarget,
+            result.DeviceTimeAfter,
+            result.Skew?.TotalSeconds,
+            elapsedMs);
+    }
+
+    private void LogConfigException(
+        string operation,
+        RuntimeSession session,
+        int? channelNo,
+        Exception exception,
+        long elapsedMs)
+    {
+        _logger.LogWarning(
+            exception,
+            "Device config {Operation} failed: deviceId={DeviceId} brand={Brand} channelNo={ChannelNo} elapsedMs={ElapsedMs}",
+            operation,
+            session.DeviceId,
+            session.Brand,
+            channelNo,
+            elapsedMs);
     }
 
     private RuntimeSession GetSession(string deviceId)

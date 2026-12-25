@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="6.1.0" />
     <ProjectReference Include="..\NvrGateway.Contracts\NvrGateway.Contracts.csproj" />
     <ProjectReference Include="..\NvrGateway.Core\NvrGateway.Core.csproj" />
     <!-- 原生 SDK 资源（sdk/{Brand}/{OS}/{Arch}）通过该引用按原目录结构进入输出与发布目录。 -->

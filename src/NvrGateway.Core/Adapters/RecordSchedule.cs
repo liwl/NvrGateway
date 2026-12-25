@@ -16,7 +16,7 @@ public sealed record RecordScheduleDay(bool AllDay, IReadOnlyList<RecordSchedule
 public sealed record RecordSchedulePlan(bool RecordEnabled, IReadOnlyList<RecordScheduleDay> Days);
 
 /// <summary>
-/// 录像计划的规范化、语义比较与审计摘要辅助。
+/// 录像计划的规范化、语义比较与日志摘要辅助。
 /// </summary>
 public static class RecordScheduleRules
 {
@@ -178,7 +178,7 @@ public static class RecordScheduleRules
         return true;
     }
 
-    /// <summary>生成审计摘要用的录像计划描述，例如 record=1, 全天=[0,1], 分段=[4:01:20-02:20]。</summary>
+    /// <summary>生成日志用的录像计划描述，例如 record=1, 全天=[0,1], 分段=[4:01:20-02:20]。</summary>
     public static string Describe(RecordSchedulePlan? plan)
     {
         if (plan is null)

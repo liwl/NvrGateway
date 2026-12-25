@@ -8,9 +8,8 @@ internal static class EndpointRouteBuilderExtensions
         endpoints.MapAuthEndpoints();
         endpoints.MapRuntimeEndpoints();
         endpoints.MapConnectionEndpoints();
+        endpoints.MapDeviceConfigEndpoints();
         endpoints.MapEventEndpoints();
-        endpoints.MapAuditEndpoints();
-        endpoints.MapConfigProxyCompatEndpoints();
         return endpoints;
     }
 }

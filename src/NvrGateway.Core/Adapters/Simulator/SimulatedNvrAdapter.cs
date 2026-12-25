@@ -13,7 +13,7 @@ public sealed class SimulatedNvrAdapter : INvrAdapter
     private const int SimulatedChannelCount = 4;
     private const int TimeReadBackToleranceSeconds = 5;
     private static readonly TimeSpan SimulatedTimeZoneOffset = TimeSpan.FromHours(8);
-    // 模拟设备初始快 95 秒，便于在校时审计中看到明显的设备时间与网关时间差值。
+    // 模拟设备初始快 95 秒，便于在校时日志中看到明显的设备时间与网关时间差值。
     private static readonly TimeSpan SimulatedInitialDrift = TimeSpan.FromSeconds(95);
 
     /// <summary>按主机名保存的模拟通道名称，进程内共享，服务重启后恢复默认名称。</summary>

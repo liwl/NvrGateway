@@ -34,7 +34,7 @@ public sealed record AdapterOperationResult(
         => new(false, new ConnectionError(code, message, vendorCode));
 }
 
-/// <summary>设备校时结果；除写入前读取失败外，均携带设备时间、写入目标与差值供审计记录。</summary>
+/// <summary>设备校时结果；除写入前读取失败外，均携带设备时间、写入目标与差值供响应和日志使用。</summary>
 public sealed record AdapterTimeAdjustResult(
     bool Success,
     ConnectionError? Error,

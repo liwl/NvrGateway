@@ -14,7 +14,9 @@
 - 海康、大华、宇视统一外部模型
 - 海康 HCNetSDK、大华 NetSDK、宇视 NetDEVSDK 的真实登录、注销、回调和通道查询适配器
 - Windows DLL / Linux SO 的跨平台动态加载
-- 同源托管的中文 Web 管理界面（入口 `/ui`）与内存会话登录
+- 基于已有连接会话的设备配置接口：设置通道名称、设备校时、配置通道录像计划
+- Serilog 控制台与按天滚动日志文件（默认 `logs/nvrgateway-.log`）
+- 同源托管的中文 Web 管理界面（入口 `/ui`）、内存会话登录与连接详情内设备配置面板
 
 `appsettings.json` 中 `NvrGateway:SimulatorEnabled` 当前为 `false`；需要无真实设备联调时改为
 `true` 或通过环境变量覆盖。启用 Simulator 时它不会加载厂商 SDK，也不会连接真实 NVR。
@@ -147,11 +149,51 @@ GET /api/v1/connections/building-a-nvr-001
 | GET | /api/v1/connections/{deviceId}/channels | 查询缓存通道 |
 | POST | /api/v1/connections/{deviceId}/channels/refresh | 刷新通道 |
 | PUT | /api/v1/connections/{deviceId}/channel-polling | 修改轮询 |
+| PUT | /api/v1/connections/{deviceId}/channels/{channelNo}/name | 设置通道名称 |
+| POST | /api/v1/connections/{deviceId}/time/adjust | 设备校时 |
+| PUT | /api/v1/connections/{deviceId}/channels/{channelNo}/record-schedule | 配置通道录像计划 |
 | GET | /api/v1/events | 查询内存事件 |
 | GET | /api/v1/auth/captcha | 获取服务端图形验证码 |
 | POST | /api/v1/auth/login | 携带验证码登录并换取短期内存会话令牌 |
 | POST | /api/v1/auth/logout | 使当前会话令牌失效 |
 | GET | /api/v1/auth/session | 查询当前令牌信息 |
+
+## 设备配置接口
+
+设备配置写操作直接复用已有连接会话，要求连接处于 `Online` 状态，并沿用 `/api/v1/*` 鉴权。三类接口均使用项目统一 `ApiError` 错误结构：
+
+~~~http
+PUT /api/v1/connections/{deviceId}/channels/{channelNo}/name
+Content-Type: application/json
+
+{ "name": "正门通道" }
+~~~
+
+~~~http
+POST /api/v1/connections/{deviceId}/time/adjust
+~~~
+
+~~~http
+PUT /api/v1/connections/{deviceId}/channels/{channelNo}/record-schedule
+Content-Type: application/json
+
+{
+  "recordEnabled": true,
+  "days": [
+    { "allDay": true, "segments": [] },
+    { "allDay": false, "segments": [ { "start": "08:00", "end": "12:00" }, { "start": "13:00", "end": "18:00" } ] },
+    { "allDay": false, "segments": [] },
+    { "allDay": false, "segments": [] },
+    { "allDay": false, "segments": [] },
+    { "allDay": false, "segments": [] },
+    { "allDay": true, "segments": [] }
+  ]
+}
+~~~
+
+- `days` 固定 7 项，下标 0 为周日、1 至 6 为周一至周六；`allDay=true` 时忽略该日分段；`recordEnabled=false` 关闭录像并忽略 `days`。
+- 时间格式 `HH:MM`，结束允许 `24:00`；同一天最多 8 段且不得重叠。
+- 配置写入成功/失败通过日志库写入控制台与文件；默认日志文件为 `logs/nvrgateway-.log`（按天滚动、保留 14 天），可在 `appsettings.json` 的 `Serilog` 节点调整。
 
 ## Web 管理界面
 
@@ -170,6 +212,7 @@ dotnet src\NvrGateway.Api\bin\Debug\net6.0\NvrGateway.Api.dll --urls http://127.
 - 同时配置 `NvrGateway:ApiKey` 时，`/api/v1/*` 接受有效 `X-Api-Key` 或有效会话令牌；验证码与登录端点仍可访问以便换取令牌。
 - 未配置 `NvrGateway:AdminPassword` 时登录端点返回 `503 AUTH_LOGIN_DISABLED`，界面会提示未启用登录。
 - 界面不保存设备清单、密码或令牌到 localStorage/sessionStorage/Cookie；重启后必须重新提交设备。
+- 选中一台 `Online` 连接后，可在连接详情页「设备配置」面板中设置通道名称、执行校时和配置录像计划；非在线连接禁用写入按钮。
 
 ## 容器部署（Docker）
 
@@ -195,7 +238,8 @@ Windows 原生 DLL。容器内设置：
 - `LD_LIBRARY_PATH=/app/sdk/Hikvision/Linux/x64:/app/sdk/Hikvision/Linux/x64/HCNetSDKCom:/app/sdk/Dahua/Linux/x64:/app/sdk/Uniview/Linux/x64`
 - 使用非 root 账号运行（uid/gid `10001`）
 - 健康检查使用程序内置的 `--healthcheck <url>` 模式（只复用 .NET 运行时，不额外安装 curl/wget）
-- 不配置数据卷：服务无持久化，重启后会话、连接、事件全部清空，需重新提交设备
+- 不配置数据卷：服务无持久化，重启后会话、连接、事件全部清空，需重新提交设备；
+  日志文件默认写入容器内 `/app/logs/nvrgateway-.log`，如需保留可挂载 `/app/logs` 目录。
 
 ### 准备与启动
 

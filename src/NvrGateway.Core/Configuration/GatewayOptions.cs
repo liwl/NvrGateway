@@ -50,13 +50,4 @@ public sealed class GatewayOptions
 
     /// <summary>登录令牌的有效期（分钟），重启后所有令牌自然失效。</summary>
     public int SessionTokenLifetimeMinutes { get; set; } = 480;
-
-    /// <summary>是否允许兼容接口的写设备配置命令；默认关闭，关闭时拒绝且不访问设备。</summary>
-    public bool EnableDeviceWrites { get; set; }
-
-    /// <summary>兼容接口写命令同时执行的上限；超出后立即拒绝，不无限排队。</summary>
-    public int WriteOperationConcurrency { get; set; } = 8;
-
-    /// <summary>内存审计环形缓冲的最大记录数。</summary>
-    public int AuditCapacity { get; set; } = 10000;
 }
