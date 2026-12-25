@@ -52,6 +52,11 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
     private const int RecordCfgSchedSize = 8;
     private const int RecordCfgManageOffset = 504;
 
+    // 网关统一模型 0=周日..6=周六；海康 NET_DVR_RECORD_V30 的 struRecAllDay / struRecordSched
+    // 下标为 0=周一..6=周日（实机核对：写下标 0 在 NVR 界面显示周一）。写入与回读均需映射。
+    private static int HikDayIndex(int apiDay) => (apiDay + 6) % 7;
+    private static int ApiDayIndex(int hikDay) => (hikDay + 1) % 7;
+
     private readonly ConcurrentDictionary<string, HikSession> _sessions = new();
     private readonly ConcurrentDictionary<int, HikSession> _sessionsByUserId = new();
     private readonly object _initializationLock = new();
@@ -455,9 +460,10 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
                 for (var day = 0; day < RecordCfgMaxDays; day++)
                 {
                     var dayPlan = planDays[day];
+                    var hikDay = HikDayIndex(day);
                     if (dayPlan.AllDay)
                     {
-                        var dayOffset = RecordCfgDayOffset + day * RecordCfgDaySize;
+                        var dayOffset = RecordCfgDayOffset + hikDay * RecordCfgDaySize;
                         Marshal.WriteInt16(configBuffer, dayOffset, 1);
                         Marshal.WriteByte(configBuffer, dayOffset + 2, 0);
                         continue;
@@ -467,7 +473,7 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
                     {
                         var segment = dayPlan.Segments[slot];
                         var offset = RecordCfgSchedOffset +
-                                     (day * RecordCfgMaxSegmentsPerDay + slot) * RecordCfgSchedSize;
+                                     (hikDay * RecordCfgMaxSegmentsPerDay + slot) * RecordCfgSchedSize;
                         Marshal.WriteByte(configBuffer, offset, (byte)(segment.StartMinute / 60));
                         Marshal.WriteByte(configBuffer, offset + 1, (byte)(segment.StartMinute % 60));
                         Marshal.WriteByte(configBuffer, offset + 2, (byte)(segment.EndMinute / 60));
@@ -554,9 +560,10 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
         var recordManage = Marshal.ReadByte(buffer, RecordCfgManageOffset);
         var enabled = recordEnabled && recordManage == 0;
         var days = new RecordScheduleDay[RecordCfgMaxDays];
-        for (var day = 0; day < RecordCfgMaxDays; day++)
+        for (var hikDay = 0; hikDay < RecordCfgMaxDays; hikDay++)
         {
-            var dayOffset = RecordCfgDayOffset + day * RecordCfgDaySize;
+            var day = ApiDayIndex(hikDay);
+            var dayOffset = RecordCfgDayOffset + hikDay * RecordCfgDaySize;
             var allDayRecord = Marshal.ReadInt16(buffer, dayOffset);
             var allDayType = Marshal.ReadByte(buffer, dayOffset + 2);
             if (allDayRecord != 0 && allDayType == 0)
@@ -569,7 +576,7 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
             for (var slot = 0; slot < RecordCfgMaxSegmentsPerDay; slot++)
             {
                 var offset = RecordCfgSchedOffset +
-                             (day * RecordCfgMaxSegmentsPerDay + slot) * RecordCfgSchedSize;
+                             (hikDay * RecordCfgMaxSegmentsPerDay + slot) * RecordCfgSchedSize;
                 var startHour = Marshal.ReadByte(buffer, offset);
                 var startMinute = Marshal.ReadByte(buffer, offset + 1);
                 var stopHour = Marshal.ReadByte(buffer, offset + 2);
