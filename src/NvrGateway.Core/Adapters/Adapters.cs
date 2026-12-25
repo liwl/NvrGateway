@@ -23,6 +23,50 @@ public sealed record AdapterProbeResult(
     bool Online,
     ConnectionError? Error);
 
+/// <summary>写操作的统一结果；失败时携带归一后的错误与设备原始错误码。</summary>
+public sealed record AdapterOperationResult(
+    bool Success,
+    ConnectionError? Error)
+{
+    public static AdapterOperationResult Ok() => new(true, null);
+
+    public static AdapterOperationResult Fail(string code, string message, string? vendorCode = null)
+        => new(false, new ConnectionError(code, message, vendorCode));
+}
+
+/// <summary>设备校时结果；除写入前读取失败外，均携带设备时间、写入目标与差值供审计记录。</summary>
+public sealed record AdapterTimeAdjustResult(
+    bool Success,
+    ConnectionError? Error,
+    DateTimeOffset? DeviceTimeBefore,
+    DateTimeOffset? WriteTarget,
+    DateTimeOffset? DeviceTimeAfter,
+    TimeSpan? Skew)
+{
+    public static AdapterTimeAdjustResult Ok(
+        DateTimeOffset deviceTimeBefore,
+        DateTimeOffset writeTarget,
+        DateTimeOffset deviceTimeAfter,
+        TimeSpan skew)
+        => new(true, null, deviceTimeBefore, writeTarget, deviceTimeAfter, skew);
+
+    public static AdapterTimeAdjustResult Fail(
+        string code,
+        string message,
+        string? vendorCode = null,
+        DateTimeOffset? deviceTimeBefore = null,
+        DateTimeOffset? writeTarget = null,
+        DateTimeOffset? deviceTimeAfter = null,
+        TimeSpan? skew = null)
+        => new(
+            false,
+            new ConnectionError(code, message, vendorCode),
+            deviceTimeBefore,
+            writeTarget,
+            deviceTimeAfter,
+            skew);
+}
+
 /// <summary>
 /// 厂商 SDK 主动上报的连接状态变化。
 /// SessionToken 用于把原生登录句柄安全地映射回当前内存会话。
@@ -51,6 +95,41 @@ public interface INvrAdapter
     Task<IReadOnlyList<NvrChannelStatus>> GetChannelsAsync(
         string sessionToken,
         string host,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 设置设备通道名称：先读取当前通道配置、只修改名称字段再写回，并回读校验。
+    /// 实现方按自身字符集与 SDK 字段上限校验名称字节长度，超限返回失败且不写入。
+    /// </summary>
+    Task<AdapterOperationResult> SetChannelNameAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        string name,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 设备校时：先读取设备当前本地时间，读取失败不得写入；按设备本地时区把网关 UTC
+    /// 时间换算为设备本地时间后写入（不修改时区、夏令时与 NTP 配置），写后回读，
+    /// 回读时间与写入目标偏差超过 5 秒时返回失败。Skew 为写入前设备时间与网关 UTC 的差值。
+    /// </summary>
+    Task<AdapterTimeAdjustResult> AdjustTimeAsync(
+        string sessionToken,
+        string host,
+        DateTimeOffset gatewayUtcNow,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 配置通道录像计划：按请求整周替换目标通道的录像计划。
+    /// record=0 关闭录像；record=1 按计划录像，同一天全天录像优先并忽略该日分段，
+    /// 未列出日期不录像；只修改目标通道的定时录像计划，不改动其他通道及存储、码流、
+    /// 报警录像配置；写入后必须回读并确认与请求语义一致。
+    /// </summary>
+    Task<AdapterOperationResult> SetRecordScheduleAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        RecordSchedulePlan plan,
         CancellationToken cancellationToken);
 }
 

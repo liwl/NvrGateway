@@ -24,7 +24,11 @@ internal static class ServiceCollectionExtensions
         services.AddSingleton<RuntimeIdentity>();
         services.AddSingleton<EphemeralSecretProtector>();
         services.AddSingleton<SessionTokenService>();
+        services.AddSingleton<DeviceWriteAuthenticator>();
         services.AddSingleton<CaptchaService>();
+        services.AddSingleton<WriteAuditBuffer>();
+        services.AddSingleton<DeviceWriteLimiter>();
+        services.AddSingleton<DeviceWriteSerializer>();
         services.AddSingleton<SimulatedNvrAdapter>();
         services.AddSingleton<HikvisionNvrAdapter>();
         services.AddSingleton<DahuaNvrAdapter>();

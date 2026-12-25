@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using NvrGateway.Contracts;
 
@@ -18,9 +19,37 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
     private const int PicCfgV30Size = 7752;
     private const int PicCfgNameOffset = 4;
     private const int PicCfgNameLength = 32;
+    // sChanName 为定长字段，需预留结尾 0，实际名称最多 31 字节。
+    private const int PicCfgNameMaxBytes = PicCfgNameLength - 1;
     private const int LoginInfoBufferSize = 512;
     private const int DeviceInfoBufferSize = 1024;
     private const int DeviceInfoCharsetOffset = 88;
+    // 时间相关配置命令与结构尺寸（HCNetSDK）。
+    private const uint GetTimeCfg = 118;
+    private const uint SetTimeCfg = 119;
+    private const uint GetZoneAndDst = 128;
+    private const uint GetNtpCfg = 224;
+    private const uint SetTimeCorrect = 432;
+    private const uint SoftHardwareAbility = 0x001; // DEVICE_SOFTHARDWARE_ABILITY(BasicCapability)
+    private const int InvalidChannel = -1;          // 0xFFFFFFFF：命令不需要通道号
+    private const int TimeCfgSize = 24;             // NET_DVR_TIME：6 × DWORD
+    private const int NtpParaSize = 80;             // NET_DVR_NTPPARA：64+2+1+1+1+1+2+8
+    private const int ZoneAndDstSize = 68;          // NET_DVR_ZONEANDDST：8+12+4+1+3+20+20
+    private const int NtpTimeDifferenceHoursOffset = 67;
+    private const int NtpTimeDifferenceMinutesOffset = 68;
+    private const int AbilityBufferSize = 64 * 1024;
+    private const int TimeReadBackToleranceSeconds = 5;
+    // 录像计划相关配置命令与 NET_DVR_RECORD_V30 结构布局（HCNetSDK）。
+    private const uint GetRecordCfgV30 = 1004;
+    private const uint SetRecordCfgV30 = 1005;
+    private const int RecordCfgV30Size = 508;
+    private const int RecordCfgMaxDays = 7;
+    private const int RecordCfgMaxSegmentsPerDay = 8;
+    private const int RecordCfgDayOffset = 8;
+    private const int RecordCfgDaySize = 4;
+    private const int RecordCfgSchedOffset = 36;
+    private const int RecordCfgSchedSize = 8;
+    private const int RecordCfgManageOffset = 504;
 
     private readonly ConcurrentDictionary<string, HikSession> _sessions = new();
     private readonly ConcurrentDictionary<int, HikSession> _sessionsByUserId = new();
@@ -168,6 +197,417 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
                 .Select(group => group.Last())
                 .OrderBy(channel => channel.ChannelNo)
                 .ToArray());
+    }
+
+    public Task<AdapterOperationResult> SetChannelNameAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        _ = host;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_sessions.TryGetValue(sessionToken, out var session))
+        {
+            return Task.FromResult(AdapterOperationResult.Fail(
+                "VENDOR_SESSION_NOT_FOUND",
+                "The Hikvision SDK session no longer exists."));
+        }
+
+        var nameBytes = session.NameEncoding.GetBytes(name);
+        if (nameBytes.Length == 0 || nameBytes.Length > PicCfgNameMaxBytes)
+        {
+            return Task.FromResult(AdapterOperationResult.Fail(
+                "INVALID_CHANNEL_NAME",
+                $"海康通道名称字节长度 {nameBytes.Length} 超出上限（最多 {PicCfgNameMaxBytes} 字节）。",
+                "HIK_NAME_TOO_LONG"));
+        }
+
+        var configSize = PicCfgV30Size;
+        var configBuffer = Marshal.AllocHGlobal(configSize);
+        try
+        {
+            // 先读取完整图像参数配置，只覆盖 sChanName 字段，其余字段原样写回。
+            ZeroMemory(configBuffer, configSize);
+            Marshal.WriteInt32(configBuffer, configSize);
+            uint bytesReturned = 0;
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    session.UserId,
+                    GetPicCfgV30,
+                    channelNo,
+                    configBuffer,
+                    (uint)configSize,
+                    ref bytesReturned))
+            {
+                var error = HikNative.NET_DVR_GetLastError();
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"读取海康通道配置失败（通道 {channelNo}）。",
+                    $"HIK_{error}"));
+            }
+
+            ZeroMemory(IntPtr.Add(configBuffer, PicCfgNameOffset), PicCfgNameLength);
+            Marshal.Copy(nameBytes, 0, IntPtr.Add(configBuffer, PicCfgNameOffset), nameBytes.Length);
+
+            if (!HikNative.NET_DVR_SetDVRConfig(
+                    session.UserId,
+                    GetPicCfgV30,
+                    channelNo,
+                    configBuffer,
+                    (uint)configSize))
+            {
+                var error = HikNative.NET_DVR_GetLastError();
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"海康通道名称写入失败（通道 {channelNo}）。",
+                    $"HIK_{error}"));
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(configBuffer);
+        }
+
+        // 写入后回读校验，不一致时不报告成功。
+        var readBack = ReadChannelName(session, channelNo);
+        if (!string.Equals(readBack, name, StringComparison.Ordinal))
+        {
+            return Task.FromResult(AdapterOperationResult.Fail(
+                "VERIFY_FAILED",
+                $"回读海康通道名称不一致：期望 \"{name}\"，实际 \"{readBack ?? string.Empty}\"。",
+                "HIK_READBACK_MISMATCH"));
+        }
+
+        return Task.FromResult(AdapterOperationResult.Ok());
+    }
+
+    public Task<AdapterTimeAdjustResult> AdjustTimeAsync(
+        string sessionToken,
+        string host,
+        DateTimeOffset gatewayUtcNow,
+        CancellationToken cancellationToken)
+    {
+        _ = host;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_sessions.TryGetValue(sessionToken, out var session))
+        {
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                "VENDOR_SESSION_NOT_FOUND",
+                "The Hikvision SDK session no longer exists."));
+        }
+
+        var utcWall = DeviceTimeMath.TruncateToUtcSecond(gatewayUtcNow);
+        var gatewayUtc = new DateTimeOffset(utcWall, TimeSpan.Zero);
+
+        // 写入前先读取设备当前本地时间；读取失败不得继续写入。
+        if (!TryReadLocalTime(session.UserId, out var deviceWall, out var readError))
+        {
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                readError == 0
+                    ? "读取海康设备时间失败：返回的时间字段无效。"
+                    : $"读取海康设备时间失败（错误码 {readError}）。",
+                readError == 0 ? "HIK_TIME_INVALID" : $"HIK_{readError}"));
+        }
+
+        // 只读取时区与夏令时配置用于换算，不向设备写入任何时区、夏令时或 NTP 参数。
+        if (!TryReadTimeZone(session.UserId, out var standardOffset, out var dst, out var zoneError))
+        {
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                zoneError == 0
+                    ? "读取海康设备时区配置失败：时区字段无效。"
+                    : $"读取海康设备时区配置失败（错误码 {zoneError}）。",
+                zoneError == 0 ? "HIK_TIMEZONE_INVALID" : $"HIK_{zoneError}"));
+        }
+
+        var standardLocalNow = utcWall + standardOffset;
+        var dstActive = IsDstActive(standardLocalNow, dst);
+        var effectiveOffset = dstActive
+            ? standardOffset.Add(TimeSpan.FromMinutes(dst.BiasMinutes))
+            : standardOffset;
+        if (effectiveOffset > TimeSpan.FromHours(14) || effectiveOffset < TimeSpan.FromHours(-14))
+        {
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                "VENDOR_NOT_SUPPORTED",
+                $"海康设备时区偏移 {effectiveOffset} 超出支持范围。",
+                "HIK_TIMEZONE_OUT_OF_RANGE"));
+        }
+
+        var deviceBefore = DeviceTimeMath.AtOffset(deviceWall, effectiveOffset);
+        var skew = deviceBefore - gatewayUtc;
+        var targetWall = utcWall + effectiveOffset;
+        var target = DeviceTimeMath.AtOffset(targetWall, effectiveOffset);
+
+        var write = WriteLocalTime(session, targetWall);
+        if (!write.Success)
+        {
+            var error = write.Error;
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                error?.Code ?? "VENDOR_OPERATION_FAILED",
+                error?.Message ?? "写入海康设备时间失败。",
+                error?.VendorCode,
+                deviceBefore,
+                target,
+                null,
+                skew));
+        }
+
+        if (!TryReadLocalTime(session.UserId, out var afterWall, out var afterError))
+        {
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                "VERIFY_FAILED",
+                "回读海康设备时间失败。",
+                afterError == 0 ? "HIK_TIME_INVALID" : $"HIK_{afterError}",
+                deviceBefore,
+                target,
+                null,
+                skew));
+        }
+
+        var deviceAfter = DeviceTimeMath.AtOffset(afterWall, effectiveOffset);
+        var deviation = (afterWall - targetWall).Duration();
+        if (deviation > TimeSpan.FromSeconds(TimeReadBackToleranceSeconds))
+        {
+            return Task.FromResult(AdapterTimeAdjustResult.Fail(
+                "VERIFY_FAILED",
+                $"回读海康设备时间与写入目标偏差 {Math.Round(deviation.TotalSeconds)} 秒，超过 {TimeReadBackToleranceSeconds} 秒。",
+                "HIK_READBACK_MISMATCH",
+                deviceBefore,
+                target,
+                deviceAfter,
+                skew));
+        }
+
+        return Task.FromResult(AdapterTimeAdjustResult.Ok(deviceBefore, target, deviceAfter, skew));
+    }
+
+    /// <summary>
+    /// 配置通道录像计划：读取 NET_DVR_RECORD_V30，整周替换录像开关、全天标记与时间段字段，
+    /// 保留录像延时/预录/码流等其它字段；写入后回读解析并与请求语义比较。
+    /// </summary>
+    public Task<AdapterOperationResult> SetRecordScheduleAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        RecordSchedulePlan plan,
+        CancellationToken cancellationToken)
+    {
+        _ = host;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_sessions.TryGetValue(sessionToken, out var session))
+        {
+            return Task.FromResult(AdapterOperationResult.Fail(
+                "VENDOR_SESSION_NOT_FOUND",
+                "The Hikvision SDK session no longer exists."));
+        }
+
+        var planDays = RecordScheduleRules.GetEffectiveDays(plan);
+        for (var day = 0; day < RecordCfgMaxDays; day++)
+        {
+            if (!planDays[day].AllDay && planDays[day].Segments.Count > RecordCfgMaxSegmentsPerDay)
+            {
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VENDOR_NOT_SUPPORTED",
+                    $"海康设备每天最多支持 {RecordCfgMaxSegmentsPerDay} 个录像时间段（dayOfWeek={day} 提交 {planDays[day].Segments.Count} 段）。",
+                    "HIK_SEGMENT_LIMIT"));
+            }
+        }
+
+        var configBuffer = Marshal.AllocHGlobal(RecordCfgV30Size);
+        try
+        {
+            ZeroMemory(configBuffer, RecordCfgV30Size);
+            Marshal.WriteInt32(configBuffer, 0, RecordCfgV30Size);
+            uint bytesReturned = 0;
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    session.UserId,
+                    GetRecordCfgV30,
+                    channelNo,
+                    configBuffer,
+                    (uint)RecordCfgV30Size,
+                    ref bytesReturned))
+            {
+                var error = HikNative.NET_DVR_GetLastError();
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"读取海康录像计划失败（通道 {channelNo}，错误码 {error}）。",
+                    $"HIK_{error}"));
+            }
+
+            // 只覆盖录像开关、录像调度与计划字段；录像延时、预录、码流、冗余、锁定等字段保留原值。
+            Marshal.WriteInt32(configBuffer, 4, plan.RecordEnabled ? 1 : 0);
+            // 录像调度 0=启用，确保计划录像实际生效。
+            Marshal.WriteByte(configBuffer, RecordCfgManageOffset, 0);
+            ZeroMemory(
+                IntPtr.Add(configBuffer, RecordCfgDayOffset),
+                RecordCfgMaxDays * RecordCfgDaySize +
+                RecordCfgMaxDays * RecordCfgMaxSegmentsPerDay * RecordCfgSchedSize);
+
+            if (plan.RecordEnabled)
+            {
+                for (var day = 0; day < RecordCfgMaxDays; day++)
+                {
+                    var dayPlan = planDays[day];
+                    if (dayPlan.AllDay)
+                    {
+                        var dayOffset = RecordCfgDayOffset + day * RecordCfgDaySize;
+                        Marshal.WriteInt16(configBuffer, dayOffset, 1);
+                        Marshal.WriteByte(configBuffer, dayOffset + 2, 0);
+                        continue;
+                    }
+
+                    for (var slot = 0; slot < dayPlan.Segments.Count; slot++)
+                    {
+                        var segment = dayPlan.Segments[slot];
+                        var offset = RecordCfgSchedOffset +
+                                     (day * RecordCfgMaxSegmentsPerDay + slot) * RecordCfgSchedSize;
+                        Marshal.WriteByte(configBuffer, offset, (byte)(segment.StartMinute / 60));
+                        Marshal.WriteByte(configBuffer, offset + 1, (byte)(segment.StartMinute % 60));
+                        Marshal.WriteByte(configBuffer, offset + 2, (byte)(segment.EndMinute / 60));
+                        Marshal.WriteByte(configBuffer, offset + 3, (byte)(segment.EndMinute % 60));
+                        Marshal.WriteByte(configBuffer, offset + 4, 0);
+                    }
+                }
+            }
+
+            if (!HikNative.NET_DVR_SetDVRConfig(
+                    session.UserId,
+                    SetRecordCfgV30,
+                    channelNo,
+                    configBuffer,
+                    (uint)RecordCfgV30Size))
+            {
+                var error = HikNative.NET_DVR_GetLastError();
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"写入海康录像计划失败（通道 {channelNo}，错误码 {error}）。",
+                    $"HIK_{error}"));
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(configBuffer);
+        }
+
+        // 写入后回读并解析为语义计划，确认与请求一致。
+        var readBackBuffer = Marshal.AllocHGlobal(RecordCfgV30Size);
+        try
+        {
+            ZeroMemory(readBackBuffer, RecordCfgV30Size);
+            Marshal.WriteInt32(readBackBuffer, 0, RecordCfgV30Size);
+            uint bytesReturned = 0;
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    session.UserId,
+                    GetRecordCfgV30,
+                    channelNo,
+                    readBackBuffer,
+                    (uint)RecordCfgV30Size,
+                    ref bytesReturned))
+            {
+                var error = HikNative.NET_DVR_GetLastError();
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VERIFY_FAILED",
+                    $"回读海康录像计划失败（错误码 {error}）。",
+                    $"HIK_{error}"));
+            }
+
+            if (!TryParseRecordSchedule(readBackBuffer, out var readBack, out var invalidReason))
+            {
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VERIFY_FAILED",
+                    $"回读海康录像计划数据无效：{invalidReason}。",
+                    "HIK_RECORDSCHED_INVALID"));
+            }
+
+            if (!RecordScheduleRules.AreEquivalent(plan, readBack))
+            {
+                return Task.FromResult(AdapterOperationResult.Fail(
+                    "VERIFY_FAILED",
+                    $"回读海康录像计划与请求不一致：期望 {RecordScheduleRules.Describe(plan)}，实际 {RecordScheduleRules.Describe(readBack)}。",
+                    "HIK_RECORDSCHED_MISMATCH"));
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(readBackBuffer);
+        }
+
+        return Task.FromResult(AdapterOperationResult.Ok());
+    }
+
+    private static bool TryParseRecordSchedule(
+        IntPtr buffer,
+        out RecordSchedulePlan plan,
+        out string? invalidReason)
+    {
+        plan = RecordScheduleRules.CreateEmpty();
+        invalidReason = null;
+
+        var recordEnabled = Marshal.ReadInt32(buffer, 4) != 0;
+        var recordManage = Marshal.ReadByte(buffer, RecordCfgManageOffset);
+        var enabled = recordEnabled && recordManage == 0;
+        var days = new RecordScheduleDay[RecordCfgMaxDays];
+        for (var day = 0; day < RecordCfgMaxDays; day++)
+        {
+            var dayOffset = RecordCfgDayOffset + day * RecordCfgDaySize;
+            var allDayRecord = Marshal.ReadInt16(buffer, dayOffset);
+            var allDayType = Marshal.ReadByte(buffer, dayOffset + 2);
+            if (allDayRecord != 0 && allDayType == 0)
+            {
+                days[day] = new RecordScheduleDay(true, Array.Empty<RecordScheduleSegment>());
+                continue;
+            }
+
+            var segments = new List<RecordScheduleSegment>();
+            for (var slot = 0; slot < RecordCfgMaxSegmentsPerDay; slot++)
+            {
+                var offset = RecordCfgSchedOffset +
+                             (day * RecordCfgMaxSegmentsPerDay + slot) * RecordCfgSchedSize;
+                var startHour = Marshal.ReadByte(buffer, offset);
+                var startMinute = Marshal.ReadByte(buffer, offset + 1);
+                var stopHour = Marshal.ReadByte(buffer, offset + 2);
+                var stopMinute = Marshal.ReadByte(buffer, offset + 3);
+                var recordType = Marshal.ReadByte(buffer, offset + 4);
+                if (recordType != 0)
+                {
+                    continue;
+                }
+
+                if (startHour == 0 && startMinute == 0 && stopHour == 0 && stopMinute == 0)
+                {
+                    continue;
+                }
+
+                if (startHour > 23 || startMinute > 59 || stopMinute > 59 ||
+                    stopHour > 24 || (stopHour == 24 && stopMinute != 0))
+                {
+                    invalidReason =
+                        $"dayOfWeek={day} 的第 {slot + 1} 个时间段无效（{startHour}:{startMinute}-{stopHour}:{stopMinute}）";
+                    return false;
+                }
+
+                var start = startHour * 60 + startMinute;
+                var stop = stopHour * 60 + stopMinute;
+                if (stop <= start)
+                {
+                    invalidReason =
+                        $"dayOfWeek={day} 的第 {slot + 1} 个时间段起止无效（{startHour}:{startMinute}-{stopHour}:{stopMinute}）";
+                    return false;
+                }
+
+                segments.Add(new RecordScheduleSegment(start, stop));
+            }
+
+            days[day] = new RecordScheduleDay(false, segments.ToArray());
+        }
+
+        plan = new RecordSchedulePlan(enabled, days);
+        return true;
     }
 
     public void Dispose()
@@ -382,6 +822,292 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
         }
     }
 
+    private static bool TryReadLocalTime(int userId, out DateTime localTime, out uint error)
+    {
+        localTime = default;
+        var buffer = Marshal.AllocHGlobal(TimeCfgSize);
+        try
+        {
+            ZeroMemory(buffer, TimeCfgSize);
+            uint bytesReturned = 0;
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    userId,
+                    GetTimeCfg,
+                    InvalidChannel,
+                    buffer,
+                    (uint)TimeCfgSize,
+                    ref bytesReturned))
+            {
+                error = HikNative.NET_DVR_GetLastError();
+                return false;
+            }
+
+            error = 0;
+            return TryParseTime(buffer, out localTime);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static bool TryParseTime(IntPtr buffer, out DateTime value)
+    {
+        value = default;
+        var year = Marshal.ReadInt32(buffer, 0);
+        var month = Marshal.ReadInt32(buffer, 4);
+        var day = Marshal.ReadInt32(buffer, 8);
+        var hour = Marshal.ReadInt32(buffer, 12);
+        var minute = Marshal.ReadInt32(buffer, 16);
+        var second = Marshal.ReadInt32(buffer, 20);
+        if (year is < 1970 or > 2100 ||
+            month is < 1 or > 12 ||
+            hour is < 0 or > 23 ||
+            minute is < 0 or > 59 ||
+            second is < 0 or > 59 ||
+            day < 1 ||
+            day > DateTime.DaysInMonth(year, month))
+        {
+            return false;
+        }
+
+        value = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Unspecified);
+        return true;
+    }
+
+    private static bool TryReadTimeZone(
+        int userId,
+        out TimeSpan standardOffset,
+        out HikDstRule dst,
+        out uint error)
+    {
+        standardOffset = TimeSpan.Zero;
+        dst = default;
+        error = 0;
+
+        var ntpBuffer = Marshal.AllocHGlobal(NtpParaSize);
+        try
+        {
+            ZeroMemory(ntpBuffer, NtpParaSize);
+            uint bytesReturned = 0;
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    userId,
+                    GetNtpCfg,
+                    InvalidChannel,
+                    ntpBuffer,
+                    (uint)NtpParaSize,
+                    ref bytesReturned))
+            {
+                error = HikNative.NET_DVR_GetLastError();
+                return false;
+            }
+
+            int hours = unchecked((sbyte)Marshal.ReadByte(ntpBuffer, NtpTimeDifferenceHoursOffset));
+            int minutes = unchecked((sbyte)Marshal.ReadByte(ntpBuffer, NtpTimeDifferenceMinutesOffset));
+            var absMinutes = minutes < 0 ? -minutes : minutes;
+            if (hours is < -12 or > 13 || (absMinutes != 0 && absMinutes != 30 && absMinutes != 45))
+            {
+                error = 0;
+                return false;
+            }
+
+            // 西区设备可能把分钟存为正数（如 GMT-03:30 记为 -3 与 30），统一按西区负偏移换算。
+            var totalMinutes = (hours * 60) + (hours < 0 && minutes > 0 ? -minutes : minutes);
+            standardOffset = TimeSpan.FromMinutes(totalMinutes);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ntpBuffer);
+        }
+
+        var zoneBuffer = Marshal.AllocHGlobal(ZoneAndDstSize);
+        try
+        {
+            ZeroMemory(zoneBuffer, ZoneAndDstSize);
+            uint bytesReturned = 0;
+            if (!HikNative.NET_DVR_GetDVRConfig(
+                    userId,
+                    GetZoneAndDst,
+                    InvalidChannel,
+                    zoneBuffer,
+                    (uint)ZoneAndDstSize,
+                    ref bytesReturned))
+            {
+                // 老设备不支持读取夏令时配置时按未启用处理，绝不写入时区/夏令时配置。
+                dst = default;
+                return true;
+            }
+
+            var enabled = Marshal.ReadInt32(zoneBuffer, 20) != 0;
+            var bias = Marshal.ReadByte(zoneBuffer, 24);
+            dst = new HikDstRule(
+                enabled && bias is 30 or 60 or 90 or 120,
+                bias,
+                Marshal.ReadInt32(zoneBuffer, 28),
+                Marshal.ReadInt32(zoneBuffer, 32),
+                Marshal.ReadInt32(zoneBuffer, 36),
+                Marshal.ReadInt32(zoneBuffer, 40),
+                Marshal.ReadInt32(zoneBuffer, 44),
+                Marshal.ReadInt32(zoneBuffer, 48),
+                Marshal.ReadInt32(zoneBuffer, 52),
+                Marshal.ReadInt32(zoneBuffer, 56),
+                Marshal.ReadInt32(zoneBuffer, 60),
+                Marshal.ReadInt32(zoneBuffer, 64));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(zoneBuffer);
+        }
+
+        return true;
+    }
+
+    private static bool IsDstActive(DateTime standardLocalNow, HikDstRule rule)
+    {
+        if (!rule.Enabled)
+        {
+            return false;
+        }
+
+        if (rule.BeginMonth is < 0 or > 11 ||
+            rule.EndMonth is < 0 or > 11 ||
+            rule.BeginWeekNo is < 0 or > 4 ||
+            rule.EndWeekNo is < 0 or > 4 ||
+            rule.BeginWeekDate is < 0 or > 6 ||
+            rule.EndWeekDate is < 0 or > 6)
+        {
+            return false;
+        }
+
+        var begin = DeviceTimeMath.ResolveMonthlyPoint(
+            standardLocalNow.Year,
+            rule.BeginMonth + 1,
+            rule.BeginWeekNo,
+            rule.BeginWeekDate,
+            rule.BeginHour,
+            rule.BeginMinute);
+        var end = DeviceTimeMath.ResolveMonthlyPoint(
+            standardLocalNow.Year,
+            rule.EndMonth + 1,
+            rule.EndWeekNo,
+            rule.EndWeekDate,
+            rule.EndHour,
+            rule.EndMinute);
+        return DeviceTimeMath.IsWithinWindow(standardLocalNow, begin, end);
+    }
+
+    private static AdapterOperationResult WriteLocalTime(HikSession session, DateTime targetWall)
+    {
+        var buffer = Marshal.AllocHGlobal(TimeCfgSize);
+        try
+        {
+            ZeroMemory(buffer, TimeCfgSize);
+            Marshal.WriteInt32(buffer, 0, targetWall.Year);
+            Marshal.WriteInt32(buffer, 4, targetWall.Month);
+            Marshal.WriteInt32(buffer, 8, targetWall.Day);
+            Marshal.WriteInt32(buffer, 12, targetWall.Hour);
+            Marshal.WriteInt32(buffer, 16, targetWall.Minute);
+            Marshal.WriteInt32(buffer, 20, targetWall.Second);
+
+            var ability = QueryTimeCorrectAbility(session.UserId);
+            var isCamera = IsIpCamera(session.DeviceInfo);
+            if (ability != false)
+            {
+                // 网络摄像机用 SET_TIMECFG 校时会禁用 NTP，优先使用只校时的 SET_TIMECORRECT。
+                if (HikNative.NET_DVR_SetDVRConfig(
+                        session.UserId,
+                        SetTimeCorrect,
+                        InvalidChannel,
+                        buffer,
+                        (uint)TimeCfgSize))
+                {
+                    return AdapterOperationResult.Ok();
+                }
+
+                var correctError = HikNative.NET_DVR_GetLastError();
+                if (isCamera)
+                {
+                    return AdapterOperationResult.Fail(
+                        "VENDOR_OPERATION_FAILED",
+                        $"海康网络摄像机校时失败（错误码 {correctError}），未使用会关闭 NTP 的 NET_DVR_SET_TIMECFG。",
+                        $"HIK_{correctError}");
+                }
+            }
+            else if (isCamera)
+            {
+                return AdapterOperationResult.Fail(
+                    "VENDOR_NOT_SUPPORTED",
+                    "海康网络摄像机不支持 NET_DVR_SET_TIMECORRECT，无法在不修改 NTP 配置的前提下校时。",
+                    "HIK_TIME_CORRECT_UNSUPPORTED");
+            }
+
+            if (HikNative.NET_DVR_SetDVRConfig(
+                    session.UserId,
+                    SetTimeCfg,
+                    InvalidChannel,
+                    buffer,
+                    (uint)TimeCfgSize))
+            {
+                return AdapterOperationResult.Ok();
+            }
+
+            var error = HikNative.NET_DVR_GetLastError();
+            return AdapterOperationResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                $"写入海康设备时间失败（错误码 {error}）。",
+                $"HIK_{error}");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>查询软硬件能力集 XML 中的 isSupportTimeCorrect；查询失败返回 null。</summary>
+    private static bool? QueryTimeCorrectAbility(int userId)
+    {
+        var buffer = Marshal.AllocHGlobal(AbilityBufferSize);
+        try
+        {
+            ZeroMemory(buffer, AbilityBufferSize);
+            if (!HikNative.NET_DVR_GetDeviceAbility(
+                    userId,
+                    SoftHardwareAbility,
+                    IntPtr.Zero,
+                    0,
+                    buffer,
+                    AbilityBufferSize))
+            {
+                return null;
+            }
+
+            var xml = Marshal.PtrToStringAnsi(buffer) ?? string.Empty;
+            var match = Regex.Match(
+                xml,
+                @"<isSupportTimeCorrect>\s*([^<]+?)\s*</isSupportTimeCorrect>",
+                RegexOptions.IgnoreCase);
+            if (!match.Success)
+            {
+                return false;
+            }
+
+            var value = match.Groups[1].Value.Trim();
+            return value.Equals("true", StringComparison.OrdinalIgnoreCase) || value == "1";
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static bool IsIpCamera(HikDeviceInfoV30 deviceInfo)
+    {
+        // wDevType 中网络摄像机（IPC、快球、鱼眼、智能 IPC 等）的常见型号段；
+        // 仅用于决定是否允许退回会关闭 NTP 的 SET_TIMECFG，待实机核对。
+        var type = deviceInfo.DeviceTypeCode;
+        return type is (>= 30 and <= 52) or (>= 1001 and <= 1015) or (>= 1110 and <= 1115) or 1211;
+    }
+
     private static void ZeroMemory(IntPtr buffer, int size)
     {
         var zeros = new byte[size];
@@ -569,10 +1295,44 @@ internal static class HikNative
 
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool NET_DVR_SetDVRConfig(
+        int userId,
+        uint command,
+        int channel,
+        IntPtr inputBuffer,
+        uint inputBufferSize);
+
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool NET_DVR_GetDVRWorkState(
         int userId,
         ref HikWorkState workState);
+
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool NET_DVR_GetDeviceAbility(
+        int userId,
+        uint abilityType,
+        IntPtr inBuffer,
+        uint inLength,
+        IntPtr outBuffer,
+        uint outLength);
 }
+
+/// <summary>NET_DVR_ZONEANDDST + NET_DVR_TIMEPOINT 解析出的夏令时规则（月份 0 基）。</summary>
+internal readonly record struct HikDstRule(
+    bool Enabled,
+    int BiasMinutes,
+    int BeginMonth,
+    int BeginWeekNo,
+    int BeginWeekDate,
+    int BeginHour,
+    int BeginMinute,
+    int EndMonth,
+    int EndWeekNo,
+    int EndWeekDate,
+    int EndHour,
+    int EndMinute);
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct HikDeviceInfoV30
