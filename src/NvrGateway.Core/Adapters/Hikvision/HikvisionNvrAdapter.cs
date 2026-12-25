@@ -15,6 +15,7 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
 {
     private const uint GetIpParaCfgV40 = 1062;
     private const uint GetPicCfgV30 = 1002;
+    private const uint SetPicCfgV30 = 1003;
     private const int MaxChannelsPerGroup = 64;
     private const int PicCfgV30Size = 7752;
     private const int PicCfgNameOffset = 4;
@@ -248,12 +249,13 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
                     $"HIK_{error}"));
             }
 
+            Marshal.WriteInt32(configBuffer, configSize);
             ZeroMemory(IntPtr.Add(configBuffer, PicCfgNameOffset), PicCfgNameLength);
             Marshal.Copy(nameBytes, 0, IntPtr.Add(configBuffer, PicCfgNameOffset), nameBytes.Length);
 
             if (!HikNative.NET_DVR_SetDVRConfig(
                     session.UserId,
-                    GetPicCfgV30,
+                    SetPicCfgV30,
                     channelNo,
                     configBuffer,
                     (uint)configSize))
