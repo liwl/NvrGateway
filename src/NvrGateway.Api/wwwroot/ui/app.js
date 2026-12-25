@@ -8,6 +8,8 @@
     'DeviceRecovered', 'AuthenticationFailed', 'ConnectionFailed', 'DeviceRemoved'
   ];
 
+  const DAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
   const state = {
     token: null,
     username: null,
@@ -29,7 +31,11 @@
     lastListSignature: '',
     deleteConfirmAt: 0,
     captchaId: null,
-    captchaUrl: null
+    captchaUrl: null,
+    view: 'ops',
+    audit: { page: 1, pageSize: 50, totalCount: 0, items: [], loaded: false, inFlight: false },
+    auditDirty: false,
+    writeInFlight: false
   };
 
   const esc = value => String(value ?? '')
@@ -109,7 +115,11 @@
       state.channels.clear();
       state.eventCursor = 0;
       state.selectedId = null;
-      showError('检测到服务实例变更（可能已重启），旧会话已清空，请重新提交设备。');
+      state.audit = { page: 1, pageSize: state.audit.pageSize, totalCount: 0, items: [], loaded: false, inFlight: false };
+      state.auditDirty = false;
+      resetWriteResults();
+      renderAudit('实例已变更，审计记录已清空，请重新查询');
+      showError('检测到服务实例变更（可能已重启），旧会话与审计视图已清空，请重新提交设备。');
     } else if (instance) {
       state.instanceId = instance;
     }
@@ -230,15 +240,18 @@
   function renderDetail() {
     const id = state.selectedId;
     const c = state.connections.find(item => item.deviceId === id);
+    const ops = state.view === 'ops';
     if (!c) {
       state.selectedId = null;
       $('detailPane').classList.add('hidden');
-      $('overviewPane').classList.remove('hidden');
+      if (ops) $('overviewPane').classList.remove('hidden');
       renderOverview();
       return;
     }
-    $('overviewPane').classList.add('hidden');
-    $('detailPane').classList.remove('hidden');
+    if (ops) {
+      $('overviewPane').classList.add('hidden');
+      $('detailPane').classList.remove('hidden');
+    }
 
     $('detailDeviceId').textContent = c.deviceId;
     $('detailState').textContent = c.status;
@@ -433,6 +446,7 @@
   async function refreshAll() {
     await Promise.all([loadRuntime(), pollList(), pollEvents()]);
     if (state.selectedId) loadChannels(state.selectedId);
+    if (state.view === 'audit') loadAudit(state.audit.loaded ? state.audit.page : 1);
   }
 
   async function loadCaptcha() {
@@ -505,7 +519,16 @@
     state.channels.clear();
     state.selectedId = null;
     state.lastListSignature = '';
+    state.audit = { page: 1, pageSize: 50, totalCount: 0, items: [], loaded: false, inFlight: false };
+    state.auditDirty = false;
+    state.writeInFlight = false;
     stopTimers();
+    clearWriteCredentials();
+    resetWriteResults();
+    setWriteBusy(false);
+    resetAuditFilters();
+    setView('ops');
+    renderAudit('已退出登录，审计视图已清空');
     $('loginOverlay').classList.remove('hidden');
     $('loginError').textContent = '';
     $('userLabel').textContent = '';
@@ -628,6 +651,355 @@
     }
   }
 
+  function resetWriteResults() {
+    for (const id of ['cfgNameResult', 'cfgTimeResult', 'cfgRecordResult']) {
+      const el = $(id);
+      if (el) { el.textContent = ''; el.className = 'write-result'; }
+    }
+  }
+
+  function setLocalError(id, message) {
+    const el = $(id);
+    el.className = 'write-result fail';
+    el.textContent = '本地校验未通过：' + message;
+  }
+
+  function setWriteResult(id, ok, status, errorId, errorMsg) {
+    const el = $(id);
+    el.className = 'write-result ' + (ok ? 'ok' : 'fail');
+    if (ok) {
+      el.textContent = '成功：errorId=0' + (status ? '，HTTP ' + status : '');
+      return;
+    }
+    el.textContent = '失败：errorId=' + errorId + (status ? '，HTTP ' + status : '') +
+      (errorMsg ? ' · ' + errorMsg : '');
+  }
+
+  function setWriteBusy(busy) {
+    $('btnSubmitName').disabled = busy;
+    $('btnSubmitTime').disabled = busy;
+    $('btnSubmitRecord').disabled = busy;
+  }
+
+  function clearWriteCredentials() {
+    $('cfgDevPwd').value = '';
+    $('cfgApiKey').value = '';
+  }
+
+  function buildDevInfo() {
+    const devIp = $('cfgDevIp').value.trim();
+    const devPort = Number($('cfgDevPort').value);
+    const devUser = $('cfgDevUser').value.trim();
+    const devPwd = $('cfgDevPwd').value;
+    if (!devIp) return { error: '请填写设备 IP / 主机（devIp）' };
+    if (!Number.isInteger(devPort) || devPort < 1 || devPort > 65535) {
+      return { error: 'devPort 必须为 1–65535 的整数' };
+    }
+    if (!devUser) return { error: '请填写设备用户名（devUser）' };
+    if (!devPwd) return { error: '请填写设备密码（devPwd）' };
+    return {
+      devInfo: {
+        devType: Number($('cfgDevType').value),
+        devIp,
+        devPort,
+        devUser,
+        devPwd
+      }
+    };
+  }
+
+  async function compatWrite(cmdType, body) {
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+    const apiKey = $('cfgApiKey').value.trim();
+    if (apiKey) headers['X-Api-Key'] = apiKey;
+    else if (state.token) headers.Authorization = 'Bearer ' + state.token;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    let response;
+    try {
+      response = await fetch('/itos/v2/ConfigProxy?cmdType=' + encodeURIComponent(cmdType), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        status: 0,
+        errorId: -1,
+        errorMsg: error.name === 'AbortError' ? '请求超时' : '请求失败: ' + error.name
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    const raw = await response.text();
+    let data = null;
+    try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+    const errorId = data && typeof data.errorId === 'number'
+      ? data.errorId
+      : (response.ok ? 0 : response.status);
+    const errorMsg = data && data.errorMsg
+      ? String(data.errorMsg)
+      : (raw || ('HTTP ' + response.status));
+    if (!response.ok) {
+      return { ok: false, status: response.status, errorId, errorMsg };
+    }
+    if (errorId !== 0) {
+      return { ok: false, status: response.status, errorId, errorMsg };
+    }
+    return { ok: true, status: response.status, errorId: 0, errorMsg: '' };
+  }
+
+  async function runWrite(resultId, cmdType, body) {
+    if (state.writeInFlight) return;
+    state.writeInFlight = true;
+    setWriteBusy(true);
+    try {
+      const res = await compatWrite(cmdType, body);
+      setWriteResult(resultId, res.ok, res.status, res.errorId, res.errorMsg);
+      if (res.ok) state.auditDirty = true;
+      return res;
+    } finally {
+      clearWriteCredentials();
+      state.writeInFlight = false;
+      setWriteBusy(false);
+    }
+  }
+
+  async function submitChannelName() {
+    const resultId = 'cfgNameResult';
+    if (state.writeInFlight) return;
+    const dev = buildDevInfo();
+    if (dev.error) { setLocalError(resultId, dev.error); return; }
+    const chnNo = Number($('cfgNameChnNo').value);
+    if (!Number.isInteger(chnNo) || chnNo <= 0) {
+      setLocalError(resultId, 'chnNo 必须为正整数');
+      return;
+    }
+    const chnName = $('cfgNameValue').value.trim();
+    if (!chnName) {
+      setLocalError(resultId, 'chnName 不能为空');
+      return;
+    }
+    await runWrite(resultId, 'SetChannelNameRequest', {
+      devInfo: dev.devInfo,
+      chnNo,
+      streamId: $('cfgNameStreamId').value.trim() || null,
+      chnName
+    });
+  }
+
+  async function submitAdjustTime() {
+    const resultId = 'cfgTimeResult';
+    if (state.writeInFlight) return;
+    const dev = buildDevInfo();
+    if (dev.error) { setLocalError(resultId, dev.error); return; }
+    await runWrite(resultId, 'AdjustTimeRequest', { devInfo: dev.devInfo });
+  }
+
+  function initRecordControls() {
+    $('recordAllDayGrid').innerHTML = DAY_LABELS.map((label, day) =>
+      '<label class="check-line"><input type="checkbox" id="cfgAllDay' + day + '" data-day="' + day + '"> ' + label + ' (' + day + ')</label>'
+    ).join('');
+  }
+
+  function syncSchedEmptyNote() {
+    const wrap = $('recordSchedRows');
+    if (!wrap.querySelector('.sched-row') && !wrap.querySelector('.empty-note')) {
+      const note = document.createElement('div');
+      note.className = 'empty-note muted';
+      note.textContent = '暂无分段；同一天最多 8 段，全天录像优先。';
+      wrap.appendChild(note);
+    }
+  }
+
+  function addScheduleRow(day = 0, start = '00:00', stop = '24:00') {
+    const wrap = $('recordSchedRows');
+    const empty = wrap.querySelector('.empty-note');
+    if (empty) empty.remove();
+    const row = document.createElement('div');
+    row.className = 'sched-row';
+    const options = DAY_LABELS.map((label, index) =>
+      '<option value="' + index + '"' + (index === day ? ' selected' : '') + '>' + label + ' (' + index + ')</option>'
+    ).join('');
+    row.innerHTML =
+      '<select class="sched-day" aria-label="dayOfWeek">' + options + '</select>' +
+      '<input class="sched-start" type="text" value="' + esc(start) + '" placeholder="HH:MM" maxlength="5" aria-label="开始时间">' +
+      '<span class="muted">至</span>' +
+      '<input class="sched-stop" type="text" value="' + esc(stop) + '" placeholder="HH:MM" maxlength="5" aria-label="结束时间">' +
+      '<button type="button" class="btn btn-ghost btn-sm sched-remove">移除</button>';
+    wrap.appendChild(row);
+  }
+
+  function collectRecordPlan() {
+    const recordAllDayList = DAY_LABELS.map((_, day) => ({
+      dayOfWeek: day,
+      recordAllDay: $('cfgAllDay' + day).checked ? 1 : 0
+    }));
+    const rows = [...$('recordSchedRows').querySelectorAll('.sched-row')];
+    const recordSchedList = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const dayOfWeek = Number(row.querySelector('.sched-day').value);
+      const startTime = row.querySelector('.sched-start').value.trim();
+      const stopTime = row.querySelector('.sched-stop').value.trim();
+      if (!startTime || !stopTime) {
+        return { error: '第 ' + (i + 1) + ' 条分段缺少开始或结束时间' };
+      }
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)) {
+        return { error: '第 ' + (i + 1) + ' 条分段 startTime 必须为 HH:MM（00:00–23:59）' };
+      }
+      if (!/^(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$/.test(stopTime)) {
+        return { error: '第 ' + (i + 1) + ' 条分段 stopTime 必须为 HH:MM（00:00–24:00）' };
+      }
+      recordSchedList.push({ dayOfWeek, startTime, stopTime });
+    }
+    return { recordAllDayList, recordSchedList };
+  }
+
+  async function submitRecordSchedule() {
+    const resultId = 'cfgRecordResult';
+    if (state.writeInFlight) return;
+    const dev = buildDevInfo();
+    if (dev.error) { setLocalError(resultId, dev.error); return; }
+    const chnNo = Number($('cfgRecChnNo').value);
+    if (!Number.isInteger(chnNo) || chnNo <= 0) {
+      setLocalError(resultId, 'chnNo 必须为正整数');
+      return;
+    }
+    const plan = collectRecordPlan();
+    if (plan.error) { setLocalError(resultId, plan.error); return; }
+    await runWrite(resultId, 'ConfigRecordSched', {
+      devInfo: dev.devInfo,
+      chnNo,
+      streamId: $('cfgRecStreamId').value.trim() || null,
+      record: Number($('cfgRecEnabled').value),
+      recordAllDayList: plan.recordAllDayList,
+      recordSchedList: plan.recordSchedList
+    });
+  }
+
+  function setView(view) {
+    state.view = view;
+    const ops = view === 'ops';
+    $('layout').classList.toggle('wide', !ops);
+    $('sidebar').classList.toggle('hidden', !ops);
+    $('configPane').classList.toggle('hidden', view !== 'config');
+    $('auditPane').classList.toggle('hidden', view !== 'audit');
+    for (const id of ['btnNavOps', 'btnNavConfig', 'btnNavAudit']) {
+      $(id).classList.toggle('active', $(id).dataset.view === view);
+    }
+    if (ops) {
+      renderDetail();
+      return;
+    }
+    $('overviewPane').classList.add('hidden');
+    $('detailPane').classList.add('hidden');
+    if (view === 'audit') {
+      loadAudit(state.audit.loaded ? state.audit.page : 1);
+    }
+  }
+
+  function renderAudit(message) {
+    const audit = state.audit;
+    const totalPages = Math.max(1, Math.ceil(audit.totalCount / Math.max(1, audit.pageSize)));
+    $('auditMeta').textContent = audit.loaded
+      ? '共 ' + audit.totalCount + ' 条 · 第 ' + audit.page + ' / ' + totalPages + ' 页 · 每页 ' + audit.pageSize + ' 条'
+      : '尚未查询';
+    $('auditPageInfo').textContent = '第 ' + audit.page + ' / ' + totalPages + ' 页';
+    $('btnAuditPrev').disabled = !audit.loaded || audit.page <= 1;
+    $('btnAuditNext').disabled = !audit.loaded || audit.page >= totalPages;
+
+    if (message) {
+      $('auditRows').innerHTML = '<tr class="empty-row"><td colspan="13">' + esc(message) + '</td></tr>';
+      return;
+    }
+    if (!audit.loaded) {
+      $('auditRows').innerHTML = '<tr class="empty-row"><td colspan="13">点击「查询」加载审计记录</td></tr>';
+      return;
+    }
+    if (!audit.items.length) {
+      $('auditRows').innerHTML = '<tr class="empty-row"><td colspan="13">暂无审计记录</td></tr>';
+      return;
+    }
+    $('auditRows').innerHTML = audit.items.map(item => {
+      const result = item.errorId === 0
+        ? '<span class="badge s-online">成功</span>'
+        : '<span class="badge s-danger">失败 ' + esc(item.errorId) + '</span>';
+      const traceId = String(item.traceId || '');
+      const traceShort = traceId.length > 14 ? traceId.slice(0, 14) + '…' : traceId;
+      return '<tr>' +
+        '<td class="mono">' + esc(fmtTime(item.occurredAt)) + '</td>' +
+        '<td class="mono">' + esc(item.sequence) + '</td>' +
+        '<td class="mono">' + esc(item.cmdType) + '</td>' +
+        '<td class="mono">' + esc(item.actor) + '</td>' +
+        '<td class="mono" title="devType ' + esc(item.devType) + '">' + esc(item.devIp || '--') + ':' + esc(item.devPort) + ' <span class="muted">#' + esc(item.devType) + '</span></td>' +
+        '<td class="mono">' + esc(item.channelNo == null ? '--' : item.channelNo) + '</td>' +
+        '<td>' + result + '</td>' +
+        '<td class="wrap">' + esc(item.errorMsg || '') + '</td>' +
+        '<td class="mono">' + esc(item.vendorCode || '') + '</td>' +
+        '<td class="mono">' + esc(item.httpStatus) + '</td>' +
+        '<td class="mono">' + esc(item.durationMs) + '</td>' +
+        '<td class="wrap">' + esc(item.actionSummary || '') + '</td>' +
+        '<td class="mono" title="' + esc(traceId) + '">' + esc(traceShort) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function loadAudit(page) {
+    if (state.audit.inFlight) return;
+    state.audit.inFlight = true;
+    const targetPage = Math.max(1, page || state.audit.page || 1);
+    const params = new URLSearchParams();
+    params.set('page', String(targetPage));
+    params.set('pageSize', String(state.audit.pageSize || 50));
+
+    const cmdType = $('auditCmdType').value;
+    if (cmdType) params.set('cmdType', cmdType);
+    const devIp = $('auditDevIp').value.trim();
+    if (devIp) params.set('devIp', devIp);
+    const devType = $('auditDevType').value.trim();
+    if (devType !== '' && Number.isFinite(Number(devType))) params.set('devType', devType);
+    const devPort = $('auditDevPort').value.trim();
+    if (devPort !== '' && Number.isFinite(Number(devPort))) params.set('devPort', devPort);
+    const from = $('auditFrom').value;
+    if (from) params.set('from', new Date(from).toISOString());
+    const to = $('auditTo').value;
+    if (to) params.set('to', new Date(to).toISOString());
+
+    try {
+      const res = await api('GET', '/api/v1/audit-logs?' + params.toString());
+      if (!res.ok || !res.data) {
+        renderAudit('审计日志加载失败');
+        return;
+      }
+      const data = res.data;
+      state.audit.page = data.page || targetPage;
+      state.audit.pageSize = data.pageSize || state.audit.pageSize;
+      state.audit.totalCount = data.totalCount || 0;
+      state.audit.items = Array.isArray(data.items) ? data.items : [];
+      state.audit.loaded = true;
+      state.auditDirty = false;
+      renderAudit();
+    } finally {
+      state.audit.inFlight = false;
+    }
+  }
+
+  function resetAuditFilters() {
+    $('auditCmdType').value = '';
+    $('auditDevIp').value = '';
+    $('auditDevType').value = '';
+    $('auditDevPort').value = '';
+    $('auditFrom').value = '';
+    $('auditTo').value = '';
+    $('auditPageSize').value = '50';
+    state.audit.pageSize = 50;
+  }
+
   function initEventTypeOptions() {
     const html = EVENT_TYPES.map(t => '<option value="' + t + '">' + t + '</option>').join('');
     $('overviewEventType').insertAdjacentHTML('beforeend', html);
@@ -658,6 +1030,41 @@
     $('btnRefreshChannels').addEventListener('click', doRefreshChannels);
     $('btnSavePolling').addEventListener('click', doSavePolling);
 
+    for (const id of ['btnNavOps', 'btnNavConfig', 'btnNavAudit']) {
+      $(id).addEventListener('click', () => setView($(id).dataset.view));
+    }
+    $('btnConfigToAudit').addEventListener('click', () => setView('audit'));
+    $('btnSubmitName').addEventListener('click', submitChannelName);
+    $('btnSubmitTime').addEventListener('click', submitAdjustTime);
+    $('btnSubmitRecord').addEventListener('click', submitRecordSchedule);
+    $('btnAddSegment').addEventListener('click', () => addScheduleRow());
+    $('recordSchedRows').addEventListener('click', event => {
+      const btn = event.target.closest('.sched-remove');
+      if (!btn) return;
+      const row = btn.closest('.sched-row');
+      if (row) row.remove();
+      syncSchedEmptyNote();
+    });
+
+    $('btnAuditQuery').addEventListener('click', () => {
+      state.audit.pageSize = Number($('auditPageSize').value) || 50;
+      loadAudit(1);
+    });
+    $('btnAuditReset').addEventListener('click', () => {
+      resetAuditFilters();
+      loadAudit(1);
+    });
+    $('btnAuditRefresh').addEventListener('click', () => {
+      loadAudit(state.audit.loaded ? state.audit.page : 1);
+    });
+    $('btnAuditPrev').addEventListener('click', () => {
+      if (state.audit.page > 1) loadAudit(state.audit.page - 1);
+    });
+    $('btnAuditNext').addEventListener('click', () => {
+      const totalPages = Math.max(1, Math.ceil(state.audit.totalCount / Math.max(1, state.audit.pageSize)));
+      if (state.audit.page < totalPages) loadAudit(state.audit.page + 1);
+    });
+
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) stopTimers();
       else if (state.token) {
@@ -677,7 +1084,10 @@
   }
 
   initEventTypeOptions();
+  initRecordControls();
   bind();
+  setView('ops');
+  renderAudit();
   $('fPollingInterval').disabled = true;
   $('fPollingStale').disabled = true;
   $('fWebhookUrl').disabled = true;
