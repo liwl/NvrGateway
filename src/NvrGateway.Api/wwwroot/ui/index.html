@@ -152,9 +152,20 @@
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>通道</th><th>名称</th><th>在线</th><th>信号状态</th><th>厂商状态</th><th>采集时间</th></tr></thead>
+            <thead><tr><th>通道</th><th>名称</th><th>在线</th><th>信号状态</th><th>厂商状态</th><th>采集时间</th><th>操作</th></tr></thead>
             <tbody id="channelRows"></tbody>
           </table>
+        </div>
+        <div id="snapPreview" class="snap-preview hidden">
+          <div class="snap-preview-head">
+            <span id="snapPreviewMeta" class="muted mono"></span>
+            <div class="panel-tools">
+              <a id="snapDownload" class="btn btn-ghost btn-sm" download>下载 JPEG</a>
+              <button type="button" id="btnClearSnap" class="btn btn-ghost btn-sm">关闭预览</button>
+            </div>
+          </div>
+          <img id="snapPreviewImage" class="snap-preview-image" alt="通道抓图预览">
+          <div id="snapPreviewError" class="write-result fail hidden"></div>
         </div>
       </div>
 

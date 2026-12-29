@@ -9,6 +9,7 @@ internal static class EndpointRouteBuilderExtensions
         endpoints.MapRuntimeEndpoints();
         endpoints.MapConnectionEndpoints();
         endpoints.MapDeviceConfigEndpoints();
+        endpoints.MapChannelSnapshotEndpoints();
         endpoints.MapEventEndpoints();
         return endpoints;
     }

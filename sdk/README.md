@@ -9,8 +9,10 @@ sdk/{Brand}/{OperatingSystem}/{Architecture}
 当前仅支持 `x64`，操作系统目录固定为 `Windows` 或 `Linux`。三家品牌目录固定为
 `Hikvision`、`Dahua` 和 `Uniview`。
 
-这里只保留登录、注销、连接状态回调、保活和通道查询所需的运行库。播放库、解码器、
-演示程序、头文件、导入库、PDB、x86 文件和 SDK 日志不纳入网关。
+这里只保留登录、注销、连接状态回调、保活、通道查询和通道抓图所需的运行库。
+海康抓图接口 `NET_DVR_CaptureJPEGPicture_NEW` 会加载预览组件，因此纳入
+`HCPreview.dll` / `libHCPreview.so`。播放解码库、演示程序、头文件、导入库、PDB、
+x86 文件和 SDK 日志不纳入网关。
 
 ## 与构建/发布的关系
 
@@ -22,7 +24,11 @@ sdk/{Brand}/{OperatingSystem}/{Architecture}
 - 运行时的解析顺序见 `NativeSdkLibraryResolver`：优先 `sdk/{Brand}/{OS}/{Arch}`，
   其次程序根目录、`runtimes/{rid}/native`、系统搜索路径。
 
-## 海康组件目录
+## 海康运行库
+
+Windows 与 Linux 均来自设备网络 SDK V6.1.11.5（Win64 / linux64，build 20251204）。
+主库、`HCCore`、OpenSSL 与 `HCNetSDKCom` 组件必须保持同一版本；抓图组件
+`HCPreview` 不能与其他版本的 `HCCore` 混用。
 
 海康设备网络 SDK 要求组件目录名为 `HCNetSDKCom`，且必须与 `HCNetSDK.dll` /
 `libhcnetsdk.so` 位于同一目录。仓库中直接使用厂商原名 `HCNetSDKCom`（不再叫 `Components`），
@@ -32,6 +38,11 @@ sdk/{Brand}/{OperatingSystem}/{Architecture}
 sdk/Hikvision/Windows/x64/HCNetSDKCom/
 sdk/Hikvision/Linux/x64/HCNetSDKCom/
 ```
+
+Windows 组件：`HCCoreDevCfg.dll`、`HCGeneralCfgMgr.dll`、`SystemTransform.dll`、
+`HCPreview.dll`。Linux 组件：`libHCCoreDevCfg.so`、`libHCGeneralCfgMgr.so`、
+`libSystemTransform.so`、`libHCPreview.so`。`HCPreview` 仅供抓图加载，网关仍不启动预览、
+不接收视频码流。
 
 ## 大华运行库
 

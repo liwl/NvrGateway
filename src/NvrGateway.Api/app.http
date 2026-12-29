@@ -348,6 +348,26 @@ POST {{baseUrl}}/api/v1/connections/{{offlineDeviceId}}/channels/refresh
 POST {{baseUrl}}/api/v1/connections/not-exists-device/channels/refresh
 
 ### ---------------------------------------------------------------------------
+### 6.1 POST /api/v1/connections/{deviceId}/channels/{channelNo}/snapshot —— 通道抓图
+### ---------------------------------------------------------------------------
+
+# 默认返回 JPEG 二进制。设备必须 Online。
+POST {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channels/1/snapshot
+Accept: image/jpeg
+
+### JSON 模式：期望 200，包含 imageBase64
+POST {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channels/1/snapshot?format=json
+Accept: application/json
+
+### partial 设备第 2 路无视频：期望 502
+POST {{baseUrl}}/api/v1/connections/{{partialDeviceId}}/channels/2/snapshot
+Accept: application/json
+
+### 未上线设备抓图：期望 409
+POST {{baseUrl}}/api/v1/connections/{{offlineDeviceId}}/channels/1/snapshot
+Accept: application/json
+
+### ---------------------------------------------------------------------------
 ### 7. PUT /api/v1/connections/{deviceId}/channel-polling —— 修改轮询设置
 ### ---------------------------------------------------------------------------
 

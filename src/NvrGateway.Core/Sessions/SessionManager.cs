@@ -641,6 +641,106 @@ public sealed class SessionManager
         }
     }
 
+    /// <summary>
+    /// 对指定通道抓取一张主码流 JPEG。仅 Online 会话可执行，与其它设备操作共用串行闸门；
+    /// 成功结果只返回给调用方，不写入会话缓存、不落盘。
+    /// </summary>
+    public async Task<CapturedChannelImage> CaptureChannelSnapshotAsync(
+        string deviceId,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        if (channelNo <= 0)
+        {
+            throw ValidationError("channelNo must be greater than 0.");
+        }
+
+        var session = GetSession(deviceId);
+        var started = Stopwatch.StartNew();
+        await session.OperationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var token = GetOnlineToken(session);
+            using var timeout = CreateSnapshotTimeout(cancellationToken);
+            var adapter = _adapterFactory.Get(session.Brand);
+
+            try
+            {
+                await EnsureChannelExistsAsync(adapter, token, session, channelNo, timeout.Token);
+
+                var result = await adapter.CaptureSnapshotAsync(
+                    token, session.Host, channelNo, timeout.Token);
+                if (!result.Success || result.JpegBytes is null)
+                {
+                    var error = result.Error ?? new ConnectionError(
+                        "VENDOR_OPERATION_FAILED",
+                        "The channel snapshot capture failed.");
+                    LogConfigFailure(
+                        "channel snapshot", session, channelNo, error, started.ElapsedMilliseconds, null);
+                    throw ToConfigException(error);
+                }
+
+                if (!JpegImage.IsJpeg(result.JpegBytes))
+                {
+                    var error = new ConnectionError(
+                        "VENDOR_OPERATION_FAILED",
+                        "The channel snapshot is not a JPEG image.");
+                    LogConfigFailure(
+                        "channel snapshot", session, channelNo, error, started.ElapsedMilliseconds, null);
+                    throw ToConfigException(error);
+                }
+
+                var capturedAt = DateTimeOffset.UtcNow;
+                _logger.LogInformation(
+                    "Channel snapshot captured: deviceId={DeviceId} brand={Brand} channelNo={ChannelNo} byteLength={ByteLength} elapsedMs={ElapsedMs}",
+                    session.DeviceId,
+                    session.Brand,
+                    channelNo,
+                    result.JpegBytes.Length,
+                    started.ElapsedMilliseconds);
+
+                return new CapturedChannelImage(
+                    _identity.InstanceId,
+                    session.DeviceId,
+                    channelNo,
+                    result.JpegBytes,
+                    capturedAt);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_TIMEOUT",
+                    "The channel snapshot capture timed out.");
+                LogConfigFailure(
+                    "channel snapshot", session, channelNo, error, started.ElapsedMilliseconds, null);
+                throw new GatewayException(
+                    StatusCodes.Status504GatewayTimeout,
+                    error.Code,
+                    error.Message);
+            }
+            catch (GatewayException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                var error = new ConnectionError(
+                    "VENDOR_OPERATION_FAILED",
+                    "The channel snapshot capture failed.");
+                LogConfigException(
+                    "channel snapshot", session, channelNo, exception, started.ElapsedMilliseconds);
+                throw new GatewayException(
+                    StatusCodes.Status502BadGateway,
+                    error.Code,
+                    error.Message);
+            }
+        }
+        finally
+        {
+            session.OperationGate.Release();
+        }
+    }
+
     internal async Task ConnectFromQueueAsync(
         RuntimeSession session,
         CancellationToken cancellationToken)
@@ -1125,7 +1225,7 @@ public sealed class SessionManager
                 throw new GatewayException(
                     StatusCodes.Status409Conflict,
                     "CONNECTION_NOT_ONLINE",
-                    "The device must be online before settings can be changed.");
+                    "The device must be online before this operation.");
             }
 
             return session.AdapterSessionToken;
@@ -1136,6 +1236,13 @@ public sealed class SessionManager
     {
         var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.OperationTimeoutSeconds)));
+        return timeout;
+    }
+
+    private CancellationTokenSource CreateSnapshotTimeout(CancellationToken cancellationToken)
+    {
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.SnapshotTimeoutSeconds)));
         return timeout;
     }
 

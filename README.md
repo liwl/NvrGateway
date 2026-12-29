@@ -1,16 +1,17 @@
 # NvrGateway
 
-多品牌 NVR 长连接网关，.NET 6，支持 Windows x64 与 Linux x64。通过 HTTP JSON 动态创建临时连接，将海康、大华、宇视设备映射为统一模型，并提供通道查询、事件与设备配置能力。
+多品牌 NVR 长连接网关，.NET 6，支持 Windows x64 与 Linux x64。通过 HTTP JSON 动态创建临时连接，将海康、大华、宇视设备映射为统一模型，并提供通道查询、通道抓图、事件与设备配置能力。
 
 ## 特性
 
 - 内存会话，无数据库、无静态设备清单；服务重启后需重新提交设备
 - 异步登录、健康检查、自动重连与手动重连
 - 通道查询与手动/定时刷新（定时刷新默认关闭）
+- 基于已有会话的通道抓图：默认返回主码流 JPEG，也可按 JSON 返回 Base64
 - 内存事件环形缓冲与异步 Webhook（HMAC-SHA256 签名）
 - 基于已有会话的设备配置：设置通道名称、设备校时、配置通道录像计划
 - 海康 HCNetSDK / 大华 NetSDK / 宇视 NetDEVSDK 适配器，Windows DLL 与 Linux SO 按系统动态加载
-- 同源托管的中文 Web 管理界面（`/ui`）、图形验证码登录与设备配置面板
+- 同源托管的中文 Web 管理界面（`/ui`）、图形验证码登录、通道抓图预览与设备配置面板
 - Serilog 控制台与按天滚动日志文件（默认 `logs/nvrgateway-.log`）
 
 ## 构建与运行
@@ -69,11 +70,14 @@ Content-Type: application/json
 | PUT | /api/v1/connections/{deviceId}/channels/{channelNo}/name | 设置通道名称 |
 | POST | /api/v1/connections/{deviceId}/time/adjust | 设备校时 |
 | PUT | /api/v1/connections/{deviceId}/channels/{channelNo}/record-schedule | 配置录像计划 |
+| POST | /api/v1/connections/{deviceId}/channels/{channelNo}/snapshot | 抓取通道 JPEG 静图 |
 | GET | /api/v1/events | 查询内存事件 |
 | GET / POST | /api/v1/auth/captcha、/api/v1/auth/login | 验证码与会话登录 |
 | POST / GET | /api/v1/auth/logout、/api/v1/auth/session | 登出与会话信息 |
 
 设备配置写操作复用 `Online` 会话，沿用 `/api/v1/*` 鉴权，统一返回 `ApiError` 错误结构。录像计划 `days` 固定 7 项（下标 0 为周日），时间格式 `HH:MM`（结束允许 `24:00`），每天最多 8 段且不得重叠；`recordEnabled=false` 关闭录像并忽略 `days`。
+
+通道抓图同样复用 `Online` 会话与设备串行闸门，超时由 `SnapshotTimeoutSeconds` 控制（默认 20 秒）。成功时默认返回 `image/jpeg`；请求 `Accept: application/json` 或 `?format=json` 时返回含 `imageBase64` 的 JSON。抓图结果不落盘、不写入会话缓存。
 
 ## Web 管理界面
 
@@ -104,7 +108,7 @@ docker compose build && docker compose up -d
 
 ## Simulator
 
-`appsettings.json` 中 `NvrGateway:SimulatorEnabled` 默认 `false`，可设为 `true` 或用环境变量覆盖。启用后不加载厂商 SDK、不连接真实设备，用于验证上层流程：密码为 `invalid`/`bad` 模拟认证失败，host 含 `offline`/`unreachable` 模拟不可达，含 `partial` 时第二通道返回 NoVideo，其余返回 4 个在线通道。
+`appsettings.json` 中 `NvrGateway:SimulatorEnabled` 默认 `false`，可设为 `true` 或用环境变量覆盖。启用后不加载厂商 SDK、不连接真实设备，用于验证上层流程：密码为 `invalid`/`bad` 模拟认证失败，host 含 `offline`/`unreachable` 模拟不可达，含 `partial` 时第二通道返回 NoVideo，含 `snapfail` 时抓图失败，其余返回 4 个在线通道。
 
 ## 安全与无持久化
 

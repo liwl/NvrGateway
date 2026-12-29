@@ -76,6 +76,18 @@ public sealed record AdapterConnectionNotification(
     bool Online,
     string? VendorCode = null);
 
+/// <summary>通道抓图结果；成功时携带 JPEG 字节，失败时携带归一错误与设备原始错误码。</summary>
+public sealed record AdapterSnapshotResult(
+    bool Success,
+    ConnectionError? Error,
+    byte[]? JpegBytes)
+{
+    public static AdapterSnapshotResult Ok(byte[] jpegBytes) => new(true, null, jpegBytes);
+
+    public static AdapterSnapshotResult Fail(string code, string message, string? vendorCode = null)
+        => new(false, new ConnectionError(code, message, vendorCode), null);
+}
+
 /// <summary>各厂商 SDK 必须实现的最小能力，不包含视频预览或码流接口。</summary>
 public interface INvrAdapter
 {
@@ -130,6 +142,16 @@ public interface INvrAdapter
         string host,
         int channelNo,
         RecordSchedulePlan plan,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 对指定通道抓取一张主码流 JPEG 静图。不启动预览、不接收视频码流；
+    /// 成功时返回 JPEG 字节，失败时返回统一错误且不得带回空图或旧图。
+    /// </summary>
+    Task<AdapterSnapshotResult> CaptureSnapshotAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
         CancellationToken cancellationToken);
 }
 

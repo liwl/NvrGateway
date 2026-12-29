@@ -36,6 +36,16 @@ GET {{baseUrl}}/api/v1/connections/{{deviceId}}/channels
 
 ###
 
+POST {{baseUrl}}/api/v1/connections/{{deviceId}}/channels/1/snapshot
+Accept: image/jpeg
+
+###
+
+POST {{baseUrl}}/api/v1/connections/{{deviceId}}/channels/1/snapshot?format=json
+Accept: application/json
+
+###
+
 PUT {{baseUrl}}/api/v1/connections/{{deviceId}}/channel-polling
 Content-Type: application/json
 

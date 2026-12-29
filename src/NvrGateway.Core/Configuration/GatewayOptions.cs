@@ -23,6 +23,9 @@ public sealed class GatewayOptions
 
     public int OperationTimeoutSeconds { get; set; } = 10;
 
+    /// <summary>通道抓图超时；抓图通常慢于配置读写，默认 20 秒。</summary>
+    public int SnapshotTimeoutSeconds { get; set; } = 20;
+
     /// <summary>允许调用方配置的最小通道轮询间隔。</summary>
     public int MinimumPollingIntervalSeconds { get; set; } = 10;
 

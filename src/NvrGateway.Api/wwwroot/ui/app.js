@@ -32,7 +32,9 @@
     deleteConfirmAt: 0,
     captchaId: null,
     captchaUrl: null,
-    configBusy: false
+    configBusy: false,
+    snapshotBusy: false,
+    snapshotUrl: null
   };
 
   const esc = value => String(value ?? '')
@@ -113,6 +115,7 @@
       state.eventCursor = 0;
       state.selectedId = null;
       resetConfigFormControls();
+      clearSnapshotPreview();
       showError('检测到服务实例变更（可能已重启），旧会话已清空，请重新提交设备。');
     } else if (instance) {
       state.instanceId = instance;
@@ -274,6 +277,8 @@
         (snap.isStale ? '已过期' : '新鲜') + ' · ' +
         (snap.lastRefreshedAt ? fmtTime(snap.lastRefreshedAt) : '从未刷新') +
         ' · ' + snap.channelCount + ' 路';
+      const online = c.status === 'Online';
+      const snapDisabled = !online || state.snapshotBusy;
       $('channelRows').innerHTML = snap.channels && snap.channels.length ? snap.channels.map(ch => `
         <tr>
           <td class="mono">${esc(ch.channelNo)}</td>
@@ -282,11 +287,12 @@
           <td><span class="sig ${signalClass(ch.signalStatus)}">${esc(ch.signalStatus)}</span></td>
           <td class="mono">${esc(ch.vendorStatus || '')}</td>
           <td class="mono">${esc(fmtTime(ch.observedAt))}</td>
+          <td><button type="button" class="btn btn-ghost btn-sm btn-snap" data-channel="${esc(ch.channelNo)}" ${snapDisabled ? 'disabled' : ''}>抓图</button></td>
         </tr>`).join('')
-        : '<tr class="empty-row"><td colspan="6">暂无通道快照，点击「刷新通道」获取</td></tr>';
+        : '<tr class="empty-row"><td colspan="7">暂无通道快照，点击「刷新通道」获取</td></tr>';
     } else {
       $('channelMeta').textContent = '未加载';
-      $('channelRows').innerHTML = '<tr class="empty-row"><td colspan="6">等待加载通道快照</td></tr>';
+      $('channelRows').innerHTML = '<tr class="empty-row"><td colspan="7">等待加载通道快照</td></tr>';
     }
 
     $('deviceSeq').textContent = 'seq ' + state.oldestAvailable + ' .. ' + state.latestSequence;
@@ -307,6 +313,7 @@
     state.deleteConfirmAt = 0;
     $('btnDelete').textContent = '删除';
     resetConfigFormControls();
+    clearSnapshotPreview();
     renderSidebar();
     renderDetail();
     if (id) loadChannels(id);
@@ -529,6 +536,7 @@
     state.configBusy = false;
     stopTimers();
     resetConfigFormControls();
+    clearSnapshotPreview();
     $('loginOverlay').classList.remove('hidden');
     $('loginError').textContent = '';
     $('userLabel').textContent = '';
@@ -778,6 +786,114 @@
     return { body: { recordEnabled: true, days } };
   }
 
+  function clearSnapshotPreview() {
+    if (state.snapshotUrl) {
+      URL.revokeObjectURL(state.snapshotUrl);
+      state.snapshotUrl = null;
+    }
+    const image = $('snapPreviewImage');
+    if (image) image.removeAttribute('src');
+    const download = $('snapDownload');
+    if (download) {
+      download.removeAttribute('href');
+      download.removeAttribute('download');
+    }
+    if ($('snapPreviewMeta')) $('snapPreviewMeta').textContent = '';
+    if ($('snapPreviewError')) {
+      $('snapPreviewError').textContent = '';
+      $('snapPreviewError').classList.add('hidden');
+    }
+    if ($('snapPreview')) $('snapPreview').classList.add('hidden');
+  }
+
+  async function doCaptureSnapshot(channelNo) {
+    const id = state.selectedId;
+    if (!id || state.snapshotBusy) return;
+    if (!Number.isInteger(channelNo) || channelNo <= 0) return;
+
+    state.snapshotBusy = true;
+    if (state.snapshotUrl) {
+      URL.revokeObjectURL(state.snapshotUrl);
+      state.snapshotUrl = null;
+    }
+    $('snapPreviewImage').removeAttribute('src');
+    $('snapDownload').removeAttribute('href');
+    $('snapDownload').removeAttribute('download');
+    renderDetail();
+    $('snapPreview').classList.remove('hidden');
+    $('snapPreviewError').classList.add('hidden');
+    $('snapPreviewMeta').textContent = '正在抓取通道 ' + channelNo + ' ...';
+
+    const headers = { Accept: 'image/jpeg' };
+    if (state.token) headers.Authorization = 'Bearer ' + state.token;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const response = await fetch(
+        '/api/v1/connections/' + encodeURIComponent(id) + '/channels/' + channelNo + '/snapshot',
+        { method: 'POST', headers, signal: controller.signal });
+      const instance = response.headers.get('X-Nvr-Instance-Id');
+      if (instance && instance !== state.instanceId && state.instanceId !== null) {
+        state.instanceId = instance;
+        state.connections = [];
+        state.events = [];
+        state.channels.clear();
+        state.eventCursor = 0;
+        state.selectedId = null;
+        resetConfigFormControls();
+        clearSnapshotPreview();
+        showError('检测到服务实例变更（可能已重启），旧会话已清空，请重新提交设备。');
+        return;
+      }
+      if (instance) state.instanceId = instance;
+
+      if (response.status === 401) {
+        state.token = null;
+        state.username = null;
+        $('userLabel').textContent = '';
+        $('btnLogout').classList.add('hidden');
+        $('loginOverlay').classList.remove('hidden');
+        $('loginError').textContent = '会话已过期或失效，请重新登录。';
+        stopTimers();
+        loadCaptcha();
+        return;
+      }
+
+      if (!response.ok) {
+        let data = null;
+        try { data = await response.json(); } catch { data = null; }
+        const code = data && data.code ? data.code : 'HTTP_' + response.status;
+        const message = data && data.message ? data.message : '抓图失败';
+        $('snapPreviewError').textContent = code + ': ' + message +
+          (data && data.traceId ? '  [trace ' + data.traceId + ']' : '');
+        $('snapPreviewError').classList.remove('hidden');
+        $('snapPreviewMeta').textContent = '通道 ' + channelNo + ' 抓图失败';
+        showError(code + ': ' + message);
+        return;
+      }
+
+      const blob = await response.blob();
+      if (state.snapshotUrl) URL.revokeObjectURL(state.snapshotUrl);
+      state.snapshotUrl = URL.createObjectURL(blob);
+      $('snapPreviewImage').src = state.snapshotUrl;
+      $('snapDownload').href = state.snapshotUrl;
+      $('snapDownload').download = id + '-ch' + channelNo + '.jpg';
+      const capturedAt = response.headers.get('X-Nvr-Captured-At');
+      $('snapPreviewMeta').textContent = '通道 ' + channelNo + ' · ' + blob.size + ' 字节' +
+        (capturedAt ? ' · ' + fmtTime(capturedAt) : '');
+      clearError();
+    } catch (error) {
+      $('snapPreviewError').textContent = '请求失败: ' + error.name;
+      $('snapPreviewError').classList.remove('hidden');
+      $('snapPreviewMeta').textContent = '通道 ' + channelNo + ' 抓图失败';
+      showError('抓图请求失败: ' + error.name);
+    } finally {
+      clearTimeout(timeout);
+      state.snapshotBusy = false;
+      if (state.selectedId) renderDetail();
+    }
+  }
+
   async function doSetChannelName() {
     const id = state.selectedId;
     if (!id || state.configBusy) return;
@@ -896,6 +1012,11 @@
     $('btnRefreshChannels').addEventListener('click', doRefreshChannels);
     $('btnSavePolling').addEventListener('click', doSavePolling);
 
+    $('channelRows').addEventListener('click', event => {
+      const btn = event.target.closest('.btn-snap');
+      if (btn) doCaptureSnapshot(Number(btn.dataset.channel));
+    });
+    $('btnClearSnap').addEventListener('click', clearSnapshotPreview);
     $('btnSetChannelName').addEventListener('click', doSetChannelName);
     $('btnAdjustTime').addEventListener('click', doAdjustTime);
     $('btnSaveRecord').addEventListener('click', doSaveRecordSchedule);

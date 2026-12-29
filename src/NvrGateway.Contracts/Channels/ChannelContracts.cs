@@ -35,3 +35,13 @@ public sealed record ChannelSnapshotResponse(
     int ChannelCount,
     IReadOnlyList<NvrChannelStatus> Channels,
     ConnectionError? LastError);
+
+/// <summary>通道抓图的 JSON 结果；默认接口直接返回 JPEG 二进制。</summary>
+public sealed record ChannelSnapshotImageResponse(
+    Guid InstanceId,
+    string DeviceId,
+    int ChannelNo,
+    string ContentType,
+    DateTimeOffset CapturedAt,
+    int ByteLength,
+    string ImageBase64);

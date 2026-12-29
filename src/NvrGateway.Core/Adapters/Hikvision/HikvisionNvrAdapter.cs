@@ -548,6 +548,75 @@ public sealed class HikvisionNvrAdapter : INvrAdapter, IDisposable
         return Task.FromResult(AdapterOperationResult.Ok());
     }
 
+    /// <summary>
+    /// 使用 NET_DVR_CaptureJPEGPicture_NEW 抓取主码流 JPEG，写入内存缓冲，不落盘、不启动预览。
+    /// 分辨率使用 0xff（当前码流），画质为最好。
+    /// </summary>
+    public Task<AdapterSnapshotResult> CaptureSnapshotAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        _ = host;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_sessions.TryGetValue(sessionToken, out var session))
+        {
+            return Task.FromResult(AdapterSnapshotResult.Fail(
+                "VENDOR_SESSION_NOT_FOUND",
+                "The Hikvision SDK session no longer exists."));
+        }
+
+        var jpegPara = new HikJpegPara { PicSize = 0xFF, PicQuality = 0 };
+        var bufferSize = JpegImage.InitialBufferBytes;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var buffer = Marshal.AllocHGlobal(bufferSize);
+            try
+            {
+                uint sizeReturned = 0;
+                if (HikNative.NET_DVR_CaptureJPEGPicture_NEW(
+                        session.UserId,
+                        channelNo,
+                        ref jpegPara,
+                        buffer,
+                        (uint)bufferSize,
+                        ref sizeReturned))
+                {
+                    if (sizeReturned == 0 || sizeReturned > (uint)bufferSize)
+                    {
+                        return Task.FromResult(AdapterSnapshotResult.Fail(
+                            "VENDOR_OPERATION_FAILED",
+                            $"海康抓图返回长度无效（通道 {channelNo}）。",
+                            "HIK_SNAP_INVALID_SIZE"));
+                    }
+
+                    var jpeg = new byte[sizeReturned];
+                    Marshal.Copy(buffer, jpeg, 0, (int)sizeReturned);
+                    return Task.FromResult(JpegImage.FromBytes(jpeg, "HIK"));
+                }
+
+                var error = HikNative.NET_DVR_GetLastError();
+                if (error == 43 && bufferSize < JpegImage.MaxBufferBytes)
+                {
+                    bufferSize = Math.Min(bufferSize * 2, JpegImage.MaxBufferBytes);
+                    continue;
+                }
+
+                return Task.FromResult(AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"海康通道抓图失败（通道 {channelNo}，错误码 {error}）。",
+                    $"HIK_{error}"));
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+    }
+
     private static bool TryParseRecordSchedule(
         IntPtr buffer,
         out RecordSchedulePlan plan,
@@ -1326,6 +1395,23 @@ internal static class HikNative
         uint inLength,
         IntPtr outBuffer,
         uint outLength);
+
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool NET_DVR_CaptureJPEGPicture_NEW(
+        int userId,
+        int channel,
+        ref HikJpegPara jpegPara,
+        IntPtr jpegPicBuffer,
+        uint picSize,
+        ref uint sizeReturned);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct HikJpegPara
+{
+    public ushort PicSize;
+    public ushort PicQuality;
 }
 
 /// <summary>NET_DVR_ZONEANDDST + NET_DVR_TIMEPOINT 解析出的夏令时规则（月份 0 基）。</summary>

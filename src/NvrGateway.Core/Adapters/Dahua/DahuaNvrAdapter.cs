@@ -49,10 +49,13 @@ public sealed class DahuaNvrAdapter : INvrAdapter, IDisposable
 
     private readonly ConcurrentDictionary<string, DahuaSession> _sessions = new();
     private readonly ConcurrentDictionary<long, DahuaSession> _sessionsByLoginId = new();
+    private readonly ConcurrentDictionary<long, DahuaPendingSnap> _pendingSnaps = new();
     private readonly object _initializationLock = new();
     private readonly ILogger<DahuaNvrAdapter> _logger;
     private readonly DahuaNative.DisconnectCallback _disconnectCallback;
     private readonly DahuaNative.ReconnectCallback _reconnectCallback;
+    private readonly DahuaNative.SnapRevCallback _snapRevCallback;
+    private int _snapSerial;
     private bool _initialized;
     private bool _disposed;
 
@@ -68,6 +71,7 @@ public sealed class DahuaNvrAdapter : INvrAdapter, IDisposable
         NativeSdkLibraryResolver.EnsureRegistered();
         _disconnectCallback = OnDisconnected;
         _reconnectCallback = OnReconnected;
+        _snapRevCallback = OnSnapReceived;
     }
 
     public event Action<AdapterConnectionNotification>? ConnectionStateChanged;
@@ -633,6 +637,205 @@ public sealed class DahuaNvrAdapter : INvrAdapter, IDisposable
         }
     }
 
+    /// <summary>
+    /// 优先使用 CLIENT_SnapPictureToFile 同步抓图；失败时回退到远程抓图回调。
+    /// SDK 通道号为 0 起，网关通道号为 1 起。
+    /// </summary>
+    public Task<AdapterSnapshotResult> CaptureSnapshotAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        _ = host;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_sessions.TryGetValue(sessionToken, out var session))
+        {
+            return Task.FromResult(AdapterSnapshotResult.Fail(
+                "VENDOR_SESSION_NOT_FOUND",
+                "The Dahua SDK session no longer exists."));
+        }
+
+        var fileResult = TrySnapPictureToFile(session.LoginId, channelNo);
+        if (fileResult.Success)
+        {
+            return Task.FromResult(fileResult);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var callbackResult = TrySnapPictureByCallback(session.LoginId, channelNo, cancellationToken);
+        if (callbackResult.Success)
+        {
+            return Task.FromResult(callbackResult);
+        }
+
+        return Task.FromResult(fileResult.Error is not null ? fileResult : callbackResult);
+    }
+
+    private AdapterSnapshotResult TrySnapPictureToFile(long loginId, int channelNo)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"nvrgw-snap-{Guid.NewGuid():N}.jpg");
+        var bufferSize = JpegImage.InitialBufferBytes;
+        var picBuffer = Marshal.AllocHGlobal(bufferSize);
+        try
+        {
+            var input = new DahuaSnapPicToFileIn
+            {
+                Size = (uint)Marshal.SizeOf<DahuaSnapPicToFileIn>(),
+                Param = CreateSnapParams(channelNo, NextSnapSerial()),
+                FilePath = path
+            };
+            var output = new DahuaSnapPicToFileOut
+            {
+                Size = (uint)Marshal.SizeOf<DahuaSnapPicToFileOut>(),
+                PicBuf = picBuffer,
+                PicBufLen = (uint)bufferSize
+            };
+
+            if (!DahuaNative.CLIENT_SnapPictureToFile(loginId, ref input, ref output, 15_000))
+            {
+                var error = DahuaNative.CLIENT_GetLastError();
+                return AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"大华通道抓图失败（通道 {channelNo}，错误码 0x{error:X8}）。",
+                    $"DAHUA_0x{error:X8}");
+            }
+
+            if (output.PicBufRetLen > 0 && output.PicBufRetLen <= (uint)bufferSize)
+            {
+                var jpeg = new byte[output.PicBufRetLen];
+                Marshal.Copy(picBuffer, jpeg, 0, (int)output.PicBufRetLen);
+                var fromBuffer = JpegImage.FromBytes(jpeg, "DAHUA");
+                if (fromBuffer.Success)
+                {
+                    return fromBuffer;
+                }
+            }
+
+            if (File.Exists(path))
+            {
+                return JpegImage.FromBytes(File.ReadAllBytes(path), "DAHUA");
+            }
+
+            return AdapterSnapshotResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                $"大华抓图未返回 JPEG 数据（通道 {channelNo}）。",
+                "DAHUA_SNAP_EMPTY");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(picBuffer);
+            TryDeleteTempFile(path);
+        }
+    }
+
+    private AdapterSnapshotResult TrySnapPictureByCallback(
+        long loginId,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        var pending = new DahuaPendingSnap(NextSnapSerial());
+        if (!_pendingSnaps.TryAdd(loginId, pending))
+        {
+            return AdapterSnapshotResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                "该大华会话已有抓图正在进行。",
+                "DAHUA_SNAP_BUSY");
+        }
+
+        try
+        {
+            var snapParams = CreateSnapParams(channelNo, pending.CmdSerial);
+            if (!DahuaNative.CLIENT_SnapPictureEx(loginId, ref snapParams, IntPtr.Zero))
+            {
+                var error = DahuaNative.CLIENT_GetLastError();
+                return AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"大华远程抓图请求失败（通道 {channelNo}，错误码 0x{error:X8}）。",
+                    $"DAHUA_0x{error:X8}");
+            }
+
+            if (!pending.Done.Wait(TimeSpan.FromSeconds(15), cancellationToken))
+            {
+                return AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_TIMEOUT",
+                    $"大华远程抓图等待超时（通道 {channelNo}）。",
+                    "DAHUA_SNAP_TIMEOUT");
+            }
+
+            return JpegImage.FromBytes(pending.JpegBytes, "DAHUA");
+        }
+        finally
+        {
+            _pendingSnaps.TryRemove(loginId, out _);
+            pending.Done.Dispose();
+        }
+    }
+
+    private static DahuaSnapParams CreateSnapParams(int channelNo, uint cmdSerial)
+        => new()
+        {
+            Channel = (uint)Math.Max(0, channelNo - 1),
+            Quality = 6,
+            ImageSize = 2,
+            Mode = 0,
+            InterSnap = 0,
+            CmdSerial = cmdSerial,
+            Reserved = new uint[4]
+        };
+
+    private uint NextSnapSerial()
+        => (uint)(Interlocked.Increment(ref _snapSerial) & 0xFFFF);
+
+    private void OnSnapReceived(
+        long loginId,
+        IntPtr buffer,
+        uint revLen,
+        uint encodeType,
+        uint cmdSerial,
+        IntPtr user)
+    {
+        _ = user;
+        if (!_pendingSnaps.TryGetValue(loginId, out var pending))
+        {
+            return;
+        }
+
+        if (pending.CmdSerial != 0 && cmdSerial != 0 && pending.CmdSerial != cmdSerial)
+        {
+            return;
+        }
+
+        // 回调缓冲只在本次调用期间有效，必须立即复制；EncodeType 10 表示 JPEG。
+        if (buffer != IntPtr.Zero && revLen > 0 && revLen <= (uint)JpegImage.MaxBufferBytes &&
+            (encodeType == 10 || encodeType == 0))
+        {
+            var jpeg = new byte[revLen];
+            Marshal.Copy(buffer, jpeg, 0, (int)revLen);
+            pending.JpegBytes = jpeg;
+        }
+
+        pending.Done.Set();
+    }
+
+    private static void TryDeleteTempFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
     private static bool TryLoadDahuaRecordConfig(
         long loginId,
         int channelId,
@@ -818,6 +1021,7 @@ public sealed class DahuaNvrAdapter : INvrAdapter, IDisposable
 
             DahuaNative.CLIENT_SetConnectTime(5_000, 1);
             DahuaNative.CLIENT_SetAutoReconnect(_reconnectCallback, IntPtr.Zero);
+            DahuaNative.CLIENT_SetSnapRevCallBack(_snapRevCallback, IntPtr.Zero);
             _initialized = true;
         }
     }
@@ -1221,6 +1425,18 @@ public sealed class DahuaNvrAdapter : INvrAdapter, IDisposable
         public int ChannelCount { get; }
         public volatile bool Connected = true;
     }
+
+    private sealed class DahuaPendingSnap
+    {
+        public DahuaPendingSnap(uint cmdSerial)
+        {
+            CmdSerial = cmdSerial;
+        }
+
+        public uint CmdSerial { get; }
+        public byte[]? JpegBytes { get; set; }
+        public ManualResetEventSlim Done { get; } = new(false);
+    }
 }
 
 internal enum DahuaLoginMode
@@ -1238,6 +1454,15 @@ internal static class DahuaNative
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     internal delegate void ReconnectCallback(long loginId, IntPtr deviceIp, int port, IntPtr user);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    internal delegate void SnapRevCallback(
+        long loginId,
+        IntPtr buffer,
+        uint revLen,
+        uint encodeType,
+        uint cmdSerial,
+        IntPtr user);
 
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1374,6 +1599,55 @@ internal static class DahuaNative
         uint inBufferSize,
         IntPtr outBuffer,
         uint outBufferSize);
+
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    internal static extern void CLIENT_SetSnapRevCallBack(SnapRevCallback callback, IntPtr user);
+
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CLIENT_SnapPictureEx(
+        long loginId,
+        ref DahuaSnapParams snapParams,
+        IntPtr reserved);
+
+    [DllImport(Library, CharSet = CharSet.Ansi, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CLIENT_SnapPictureToFile(
+        long loginId,
+        ref DahuaSnapPicToFileIn inParam,
+        ref DahuaSnapPicToFileOut outParam,
+        int waitMilliseconds);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DahuaSnapParams
+{
+    public uint Channel;
+    public uint Quality;
+    public uint ImageSize;
+    public uint Mode;
+    public uint InterSnap;
+    public uint CmdSerial;
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
+    public uint[] Reserved;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+internal struct DahuaSnapPicToFileIn
+{
+    public uint Size;
+    public DahuaSnapParams Param;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+    public string FilePath;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DahuaSnapPicToFileOut
+{
+    public uint Size;
+    public IntPtr PicBuf;
+    public uint PicBufLen;
+    public uint PicBufRetLen;
 }
 
 [StructLayout(LayoutKind.Sequential)]

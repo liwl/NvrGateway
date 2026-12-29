@@ -43,6 +43,8 @@ public sealed class UniviewNvrAdapter : INvrAdapter, IDisposable
     private const int TimeSectionEndOffset = 64;
     private const int TimeSectionArmingTypeOffset = 128;
     private const int TimedArmingType = 0;           // NETDEV_ARMING_TYPE_TIMING
+    private const int StreamIndexMain = 0;           // NETDEV_LIVE_STREAM_INDEX_MAIN
+    private const int PictureFormatJpg = 1;          // NETDEV_PICTURE_JPG
 
     private readonly ConcurrentDictionary<string, UniviewSession> _sessions = new();
     private readonly ConcurrentDictionary<nint, UniviewSession> _sessionsByUserId = new();
@@ -590,6 +592,144 @@ public sealed class UniviewNvrAdapter : INvrAdapter, IDisposable
         finally
         {
             Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>
+    /// 使用 NETDEV_CaptureNoPreviewV2 抓取主码流 JPEG 到内存；失败时回退到临时文件接口并立即删除文件。
+    /// </summary>
+    public Task<AdapterSnapshotResult> CaptureSnapshotAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        _ = host;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_sessions.TryGetValue(sessionToken, out var session))
+        {
+            return Task.FromResult(AdapterSnapshotResult.Fail(
+                "VENDOR_SESSION_NOT_FOUND",
+                "The Uniview SDK session no longer exists."));
+        }
+
+        var memoryResult = TryCaptureNoPreviewV2(session.UserId, channelNo);
+        if (memoryResult.Success)
+        {
+            return Task.FromResult(memoryResult);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var fileResult = TryCaptureNoPreviewToTempFile(session.UserId, channelNo);
+        if (fileResult.Success)
+        {
+            return Task.FromResult(fileResult);
+        }
+
+        return Task.FromResult(memoryResult.Error is not null ? memoryResult : fileResult);
+    }
+
+    private static AdapterSnapshotResult TryCaptureNoPreviewV2(IntPtr userId, int channelNo)
+    {
+        var bufferSize = JpegImage.InitialBufferBytes;
+        while (true)
+        {
+            var buffer = Marshal.AllocHGlobal(bufferSize);
+            try
+            {
+                var realSize = 0;
+                if (UniviewNative.NETDEV_CaptureNoPreviewV2(
+                        userId,
+                        channelNo,
+                        StreamIndexMain,
+                        PictureFormatJpg,
+                        bufferSize,
+                        buffer,
+                        ref realSize))
+                {
+                    if (realSize <= 0 || realSize > bufferSize)
+                    {
+                        return AdapterSnapshotResult.Fail(
+                            "VENDOR_OPERATION_FAILED",
+                            $"宇视抓图返回长度无效（通道 {channelNo}）。",
+                            "UNIVIEW_SNAP_INVALID_SIZE");
+                    }
+
+                    var jpeg = new byte[realSize];
+                    Marshal.Copy(buffer, jpeg, 0, realSize);
+                    return JpegImage.FromBytes(jpeg, "UNIVIEW");
+                }
+
+                var error = UniviewNative.NETDEV_GetLastError();
+                if (bufferSize < JpegImage.MaxBufferBytes)
+                {
+                    bufferSize = JpegImage.MaxBufferBytes;
+                    continue;
+                }
+
+                return AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"宇视通道抓图失败（通道 {channelNo}，错误码 {error}）。",
+                    $"UNIVIEW_{error}");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+    }
+
+    private static AdapterSnapshotResult TryCaptureNoPreviewToTempFile(IntPtr userId, int channelNo)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"nvrgw-snap-{Guid.NewGuid():N}.jpg");
+        try
+        {
+            if (!UniviewNative.NETDEV_CaptureNoPreview(
+                    userId,
+                    channelNo,
+                    StreamIndexMain,
+                    path,
+                    PictureFormatJpg))
+            {
+                var error = UniviewNative.NETDEV_GetLastError();
+                return AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"宇视通道抓图失败（通道 {channelNo}，错误码 {error}）。",
+                    $"UNIVIEW_{error}");
+            }
+
+            if (!File.Exists(path))
+            {
+                return AdapterSnapshotResult.Fail(
+                    "VENDOR_OPERATION_FAILED",
+                    $"宇视抓图未生成图片文件（通道 {channelNo}）。",
+                    "UNIVIEW_SNAP_FILE_MISSING");
+            }
+
+            var jpeg = File.ReadAllBytes(path);
+            return JpegImage.FromBytes(jpeg, "UNIVIEW");
+        }
+        finally
+        {
+            TryDeleteTempFile(path);
+        }
+    }
+
+    private static void TryDeleteTempFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 
@@ -1188,6 +1328,26 @@ internal static class UniviewNative
 
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
     internal static extern int NETDEV_GetLastError();
+
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool NETDEV_CaptureNoPreviewV2(
+        IntPtr userId,
+        int channelId,
+        int streamType,
+        int captureMode,
+        int picBufferSize,
+        IntPtr picBuffer,
+        ref int picRealSize);
+
+    [DllImport(Library, CharSet = CharSet.Ansi, CallingConvention = CallingConvention.StdCall)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool NETDEV_CaptureNoPreview(
+        IntPtr userId,
+        int channelId,
+        int streamType,
+        string fileName,
+        int captureMode);
 }
 
 [StructLayout(LayoutKind.Sequential)]

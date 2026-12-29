@@ -300,6 +300,47 @@ public sealed class SimulatedNvrAdapter : INvrAdapter
         return Task.FromResult(AdapterOperationResult.Ok());
     }
 
+    /// <summary>
+    /// 模拟通道抓图：地址含 snapfail 时失败；partial 设备的第 2 路无视频时拒绝抓图；
+    /// 其余通道返回内置 JPEG。
+    /// </summary>
+    public Task<AdapterSnapshotResult> CaptureSnapshotAsync(
+        string sessionToken,
+        string host,
+        int channelNo,
+        CancellationToken cancellationToken)
+    {
+        _ = sessionToken;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (channelNo < 1 || channelNo > SimulatedChannelCount)
+        {
+            return Task.FromResult(AdapterSnapshotResult.Fail(
+                "CHANNEL_NOT_FOUND",
+                $"通道不存在: {channelNo}",
+                "SIM_CHANNEL_NOT_FOUND"));
+        }
+
+        if (host.Contains("snapfail", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult(AdapterSnapshotResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                "模拟设备抓图失败。",
+                "SIM_SNAP_FAILED"));
+        }
+
+        var partial = host.Contains("partial", StringComparison.OrdinalIgnoreCase);
+        if (partial && channelNo == 2)
+        {
+            return Task.FromResult(AdapterSnapshotResult.Fail(
+                "VENDOR_OPERATION_FAILED",
+                "模拟通道当前无视频，无法抓图。",
+                "SIM_NO_VIDEO"));
+        }
+
+        return Task.FromResult(JpegImage.FromBytes(LoadSimulatedJpeg(), "SIM"));
+    }
+
     private ConcurrentDictionary<int, RecordSchedulePlan> GetRecordPlans(string host)
     {
         return _recordPlans.GetOrAdd(host, static _ => new ConcurrentDictionary<int, RecordSchedulePlan>());
@@ -323,5 +364,15 @@ public sealed class SimulatedNvrAdapter : INvrAdapter
         return Enum.TryParse<NvrBrand>(brandText, ignoreCase: true, out var brand)
             ? brand
             : NvrBrand.Hikvision;
+    }
+
+    private static byte[] LoadSimulatedJpeg()
+    {
+        var assembly = typeof(SimulatedNvrAdapter).Assembly;
+        using var stream = assembly.GetManifestResourceStream("NvrGateway.Core.Adapters.Simulator.sim-snap.jpg")
+            ?? throw new InvalidOperationException("The simulated snapshot JPEG resource is missing.");
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
     }
 }

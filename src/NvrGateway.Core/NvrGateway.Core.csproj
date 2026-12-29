@@ -10,4 +10,7 @@
     <ProjectReference Include="..\NvrGateway.Contracts\NvrGateway.Contracts.csproj" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Adapters\Simulator\sim-snap.jpg" />
+  </ItemGroup>
 </Project>

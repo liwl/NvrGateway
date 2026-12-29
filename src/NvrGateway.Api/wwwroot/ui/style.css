@@ -295,6 +295,16 @@ h1 { margin: 0; font-size: 17px; font-weight: 600; }
 .sched-row select { width: 112px; }
 .sched-row input { width: 78px; font-family: var(--mono); text-align: center; }
 .empty-note { font-size: 12px; padding: 2px 0; }
+.snap-preview { padding: 10px 12px 12px; border-top: 1px solid var(--border-soft); }
+.snap-preview-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 8px;
+}
+.snap-preview-image {
+  display: block; max-width: 100%; max-height: 360px;
+  border: 1px solid var(--border); border-radius: 4px; background: #0b1016;
+}
+.snap-preview a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 
 @media (max-width: 880px) {
   .layout { grid-template-columns: 230px 1fr; }
